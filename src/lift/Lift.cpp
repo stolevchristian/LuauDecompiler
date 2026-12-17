@@ -3246,6 +3246,23 @@ struct Lifter
         return b.begin == i && b.id != 0 && b.preds.empty();
     }
 
+    bool isBareReturn(int i) const
+    {
+        return i >= 0 && i < int(an.insns.size()) && an.insns[i].op == LOP_RETURN && an.insns[i].b == 1;
+    }
+
+    // Does a jump to target leave the loop as `break` does? Besides the loop exit itself: when the exit is a
+    // bare RETURN (the compiler turns a jump to the function's final RETURN into a RETURN), a jump past the
+    // loop to another bare RETURN does the same thing.
+    bool isLoopExit(const LoopCtx* ctx, int target) const
+    {
+        if (!ctx)
+            return false;
+        if (target == ctx->breakTarget)
+            return true;
+        return target > ctx->breakTarget && isBareReturn(target) && isBareReturn(ctx->breakTarget);
+    }
+
     bool jumpToJoinIsFallthrough(int end, int target) const
     {
         return isJoinTarget(target) && fallsThroughTo(end, target, 0);
@@ -3357,7 +3374,7 @@ struct Lifter
                 {
                     // jump to the next instruction (left behind by loop unrolling): no effect
                 }
-                else if (ctx && target == ctx->breakTarget)
+                else if (isLoopExit(ctx, target))
                     emit(mkStmt(StmtKind::Break));
                 else if (ctx && (target == ctx->continueTarget || target == ctx->headerIdx))
                     {
@@ -4376,7 +4393,7 @@ struct Lifter
         int F = chain.falseTarget;
 
         // repeat ... until cond: the chain falls through into the back jump and exits the loop
-        if (ctx && ctx->untilAllowed && out == ctx->bodyOut && !ctx->sawContinue && S == end && F == ctx->breakTarget)
+        if (ctx && ctx->untilAllowed && out == ctx->bodyOut && !ctx->sawContinue && S == end && isLoopExit(ctx, F))
         {
             ctx->sawUntil = true;
             ctx->untilCond = negate(chain.cond);
@@ -4384,7 +4401,7 @@ struct Lifter
         }
 
         // the false edge leaves the loop: if not cond then break end
-        if (F == ctx->breakTarget)
+        if (isLoopExit(ctx, F))
         {
             emit(makeIf(negate(chain.cond), {mkStmt(StmtKind::Break)}));
             return S;
