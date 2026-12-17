@@ -2733,21 +2733,35 @@ struct Lifter
     // range" only when falling off the end really goes to that join: the instruction at end is (a chain
     // of) unconditional jumps to it. Otherwise the jump skips code the fallthrough runs (a trailing
     // break of the enclosing branch, for example).
+    // An unconditional jump nothing reaches: the compiler leaves one after `if c then else break end`,
+    // where the condition already jumps to the break target and the else body is the dead JUMP.
+    bool isDeadJump(int i) const
+    {
+        if (i <= 0 || i >= int(an.insns.size()) || (an.insns[i].op != LOP_JUMP && an.insns[i].op != LOP_JUMPX))
+            return false;
+        const Block& b = an.cfg.blockOf(i);
+        return b.begin == i && b.id != 0 && b.preds.empty();
+    }
+
     bool jumpToJoinIsFallthrough(int end, int target) const
     {
-        if (!isJoinTarget(target))
+        return isJoinTarget(target) && fallsThroughTo(end, target, 0);
+    }
+
+    // Does control arriving at pos reach target through unconditional jumps only? A dead jump at pos (the
+    // unreachable else body of `if c then else break end`) may also be stepped over: nothing runs it.
+    bool fallsThroughTo(int pos, int target, int depth) const
+    {
+        if (pos == target)
+            return true;
+        if (depth > 16 || pos < 0 || pos >= int(an.insns.size()))
             return false;
-        int pos = end;
-        for (int steps = 0; steps < 16 && pos >= 0 && pos < int(an.insns.size()); ++steps)
-        {
-            if (pos == target)
-                return true;
-            const Insn& in = an.insns[pos];
-            if ((in.op != LOP_JUMP && in.op != LOP_JUMPX) || in.jumpTarget < 0)
-                return false;
-            pos = an.targetIdx(pos);
-        }
-        return pos == target;
+        const Insn& in = an.insns[pos];
+        if ((in.op != LOP_JUMP && in.op != LOP_JUMPX) || in.jumpTarget < 0)
+            return false;
+        if (fallsThroughTo(an.targetIdx(pos), target, depth + 1))
+            return true;
+        return isDeadJump(pos) && fallsThroughTo(pos + 1, target, depth + 1);
     }
 
     // Lift [i, stop) as `if not flag then ... end`.
@@ -2960,9 +2974,20 @@ struct Lifter
 
         beforeConstruct(headerIdx, exitIdx);
         std::set<int> written = an.writtenIn(headerIdx, exitIdx);
+        // jumps past the exit (inlined returns) become `escaped = true; break`: values they carry to their
+        // target need a variable that outlives the loop, like values carried to the exit
+        std::set<int> escapeTargets;
+        for (int k = headerIdx; k < backIdx; ++k)
+            if (isUncondJump(an.insns[k].op) && an.insns[k].jumpTarget >= 0 && an.targetIdx(k) > exitIdx)
+                escapeTargets.insert(an.targetIdx(k));
         for (int r : written)
-            if (an.liveIn[an.cfg.blockOf(headerIdx).id][r] || an.liveAt(exitIdx, r))
+        {
+            bool liveAtEscape = false;
+            for (int t : escapeTargets)
+                liveAtEscape = liveAtEscape || an.liveAt(t, r);
+            if (an.liveIn[an.cfg.blockOf(headerIdx).id][r] || an.liveAt(exitIdx, r) || liveAtEscape)
                 declareBefore(r, false);
+        }
         beforeStatement();
 
         LoopCtx ctx;
@@ -3878,7 +3903,13 @@ struct Lifter
         {
             int T = an.targetIdx(F - 1);
             bool emptyThen = F - 1 == S;
-            if (ctx && T == ctx->breakTarget)
+            if (ctx && isDeadJump(F - 1) && T == ctx->breakTarget)
+            {
+                // an unreachable jump to the loop exit is the else body of a nested `if c then else break end`
+                // (the condition jumps to the exit directly), not a trailing break of this branch
+                thenEnd = F - 1;
+            }
+            else if (ctx && T == ctx->breakTarget)
             {
                 thenEnd = F - 1;
                 tail = mkStmt(StmtKind::Break);

@@ -9,11 +9,11 @@ local function g(a, b, c)
     return "no"
 end
 print(g(1, 1), g(1, nil), g(nil, nil, 1), g(nil, nil, nil))
-local function k(a, y)
+local function k(a, y, n)
     local out = {}
     if a then else out[#out + 1] = "else" end
     if a and false then out[#out + 1] = "never" end
-    for i = 1, 3 do
+    for i = 1, n do
         if i == y then
             if a then else break end
         end
@@ -21,4 +21,4 @@ local function k(a, y)
     end
     return table.concat(out, ",")
 end
-print(k(true, 2), k(false, 2), k(nil, 5))
+print(k(true, 2, 3), k(false, 2, 3), k(nil, 5, 3))
