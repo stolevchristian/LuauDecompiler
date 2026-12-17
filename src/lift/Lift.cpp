@@ -7,6 +7,7 @@
 #include "Luau/Bytecode.h"
 
 #include <algorithm>
+#include <climits>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -217,6 +218,266 @@ bool stmtsReadName(const std::vector<StmtP>& stmts, const std::string& name)
             return true;
     }
     return false;
+}
+
+// ----- local scoping -----
+//
+// Without debug info the lifter cannot see the source's `do ... end` blocks, so all of their locals
+// end up in the enclosing block. Luau allows 200 active locals (registers) per function: a block that
+// declares too many is split into runs of statements whose locals are never referenced after the run,
+// and groups of those runs are wrapped in `do ... end`. Nothing outside a group can see its locals, so
+// the wrapping changes no meaning.
+
+static void collectNames(const ExprP& e, std::set<std::string>& out);
+static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out);
+
+static void collectNames(const ExprP& e, std::set<std::string>& out)
+{
+    if (!e)
+        return;
+    if (e->kind == ExprKind::Local || e->kind == ExprKind::Upvalue)
+        out.insert(e->str);
+    collectNames(e->a, out);
+    collectNames(e->b, out);
+    for (const ExprP& arg : e->args)
+        collectNames(arg, out);
+    for (const TableItem& item : e->items)
+    {
+        collectNames(item.key, out);
+        collectNames(item.value, out);
+    }
+    if (e->func)
+        collectNames(e->func->body, out);
+}
+
+static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out)
+{
+    for (const StmtP& s : stmts)
+    {
+        if (!s)
+            continue;
+        for (const ExprP& x : s->targets)
+            collectNames(x, out);
+        for (const ExprP& x : s->values)
+            collectNames(x, out);
+        collectNames(s->expr, out);
+        if (s->func)
+            collectNames(s->func->body, out);
+        for (const IfClause& c : s->clauses)
+        {
+            collectNames(c.cond, out);
+            collectNames(c.body, out);
+        }
+        collectNames(s->elseBody, out);
+        collectNames(s->body, out);
+    }
+}
+
+static int declaredBy(const StmtP& s)
+{
+    if (s->kind == StmtKind::Local || s->kind == StmtKind::LocalFunction)
+        return std::max<int>(1, int(s->names.size()));
+    return 0;
+}
+
+static constexpr int kLocalBudget = 150; // leaves room for temporaries below Luau's limit of 200
+static constexpr int kDoGroup = 40;
+
+static void scopeLocalsIn(std::vector<StmtP>& block, int outer, const ExprP& tail);
+
+static void scopeLocalsInFunction(const FunctionP& fn)
+{
+    if (fn)
+        scopeLocalsIn(fn->body, int(fn->params.size()), nullptr);
+}
+
+static void scopeLocalsInExpr(const ExprP& e)
+{
+    if (!e)
+        return;
+    if (e->kind == ExprKind::Function)
+        scopeLocalsInFunction(e->func);
+    scopeLocalsInExpr(e->a);
+    scopeLocalsInExpr(e->b);
+    for (const ExprP& arg : e->args)
+        scopeLocalsInExpr(arg);
+    for (const TableItem& item : e->items)
+    {
+        scopeLocalsInExpr(item.key);
+        scopeLocalsInExpr(item.value);
+    }
+}
+
+// tail: an expression evaluated after the block that still sees its locals (`until` of a repeat)
+static void scopeLocalsIn(std::vector<StmtP>& block, int outer, const ExprP& tail)
+{
+    int own = 0;
+    for (const StmtP& s : block)
+        own += declaredBy(s);
+
+    // splitting only helps when this block declares more than one group holds (otherwise each `do` body
+    // would be over the budget again and be wrapped again)
+    if (outer + own > kLocalBudget && own > kDoGroup)
+    {
+        const int n = int(block.size());
+        // statements referencing each name, in order (n for the tail expression)
+        std::map<std::string, std::vector<int>> refsTo;
+        for (int j = 0; j < n; ++j)
+        {
+            std::set<std::string> refs;
+            collectNames(std::vector<StmtP>{block[j]}, refs);
+            for (const std::string& name : refs)
+                refsTo[name].push_back(j);
+        }
+        if (tail)
+        {
+            std::set<std::string> refs;
+            collectNames(tail, refs);
+            for (const std::string& name : refs)
+                refsTo[name].push_back(n);
+        }
+        // declarations of each name in this block: a later one shadows the earlier, so the earlier's uses
+        // end at the redeclaring statement (whose value may still read it)
+        std::map<std::string, std::vector<int>> declsOf;
+        for (int j = 0; j < n; ++j)
+            if (block[j]->kind == StmtKind::Local || block[j]->kind == StmtKind::LocalFunction)
+                for (const std::string& name : block[j]->names)
+                    declsOf[name].push_back(j);
+
+        // reach of each statement: the last statement referencing a local it declares (itself if none)
+        std::vector<int> reachOf(n);
+        for (int j = 0; j < n; ++j)
+        {
+            reachOf[j] = j;
+            if (block[j]->kind != StmtKind::Local && block[j]->kind != StmtKind::LocalFunction)
+                continue;
+            for (const std::string& name : block[j]->names)
+            {
+                const std::vector<int>& decls = declsOf[name];
+                auto next = std::upper_bound(decls.begin(), decls.end(), j);
+                int limit = next == decls.end() ? n : *next;
+                auto it = refsTo.find(name);
+                if (it == refsTo.end())
+                    continue;
+                auto last = std::upper_bound(it->second.begin(), it->second.end(), limit);
+                if (last != it->second.begin())
+                    reachOf[j] = std::max(reachOf[j], *std::prev(last));
+            }
+        }
+
+        // Plan with declarations living longer than `span` statements kept in this block; the statements
+        // between them are cut into the shortest runs whose locals die inside the run, and consecutive runs
+        // are grouped into `do` blocks. Returns the most locals active at once.
+        auto plan = [&](int span, std::vector<StmtP>& result) {
+            int kept = outer, peak = outer;
+            std::vector<StmtP> group;
+            int groupDecls = 0;
+            auto closeGroup = [&]() {
+                if (groupDecls > 0)
+                {
+                    StmtP d = mkStmt(StmtKind::Do);
+                    d->body = std::move(group);
+                    result.push_back(d);
+                }
+                else
+                    result.insert(result.end(), group.begin(), group.end());
+                group.clear();
+                groupDecls = 0;
+            };
+            int j = 0;
+            while (j < n)
+            {
+                if (declaredBy(block[j]) > 0 && reachOf[j] - j > span)
+                {
+                    closeGroup();
+                    result.push_back(block[j]);
+                    kept += declaredBy(block[j]);
+                    peak = std::max(peak, kept);
+                    j++;
+                    continue;
+                }
+                // the shortest run from j that closes before the next kept declaration
+                int reach = j, end = -1;
+                for (int k = j; k < n; ++k)
+                {
+                    if (k > j && declaredBy(block[k]) > 0 && reachOf[k] - k > span)
+                        break;
+                    reach = std::max(reach, reachOf[k]);
+                    if (reach <= k)
+                    {
+                        end = k;
+                        break;
+                    }
+                }
+                if (end < 0)
+                {
+                    // cannot close: the statement stays in this block with its locals
+                    closeGroup();
+                    result.push_back(block[j]);
+                    kept += declaredBy(block[j]);
+                    peak = std::max(peak, kept);
+                    j++;
+                    continue;
+                }
+                int decls = 0;
+                for (int k = j; k <= end; ++k)
+                    decls += declaredBy(block[k]);
+                if (groupDecls > 0 && groupDecls + decls > kDoGroup)
+                    closeGroup();
+                for (int k = j; k <= end; ++k)
+                    group.push_back(block[k]);
+                groupDecls += decls;
+                peak = std::max(peak, kept + groupDecls);
+                j = end + 1;
+            }
+            closeGroup();
+            return peak;
+        };
+
+        std::vector<StmtP> best;
+        int bestPeak = INT_MAX;
+        for (int span : {n, 256, 128, 64, 32, 16, 8, 4, 2, 1, 0})
+        {
+            std::vector<StmtP> result;
+            int peak = plan(span, result);
+            if (peak < bestPeak)
+            {
+                bestPeak = peak;
+                best = std::move(result);
+            }
+            if (bestPeak <= kLocalBudget)
+                break;
+        }
+        bool wrapsAll = best.size() == 1 && best[0]->kind == StmtKind::Do && best[0]->body.size() == block.size();
+        if (!wrapsAll && bestPeak < outer + own)
+            block = std::move(best);
+    }
+
+    int active = outer;
+    for (const StmtP& s : block)
+    {
+        for (const ExprP& x : s->targets)
+            scopeLocalsInExpr(x);
+        for (const ExprP& x : s->values)
+            scopeLocalsInExpr(x);
+        scopeLocalsInExpr(s->expr);
+        if (s->func)
+            scopeLocalsInFunction(s->func);
+        for (IfClause& c : s->clauses)
+        {
+            scopeLocalsInExpr(c.cond);
+            scopeLocalsIn(c.body, active, nullptr);
+        }
+        scopeLocalsIn(s->elseBody, active, nullptr);
+        int loopRegs = s->kind == StmtKind::NumFor || s->kind == StmtKind::GenFor ? int(s->names.size()) + 3 : 0;
+        scopeLocalsIn(s->body, active + loopRegs, s->kind == StmtKind::Repeat ? s->expr : nullptr);
+        active += declaredBy(s);
+    }
+}
+
+static void scopeLocals(const FunctionP& fn)
+{
+    scopeLocalsInFunction(fn);
 }
 
 ExprP negate(const ExprP& e)
@@ -1016,6 +1277,7 @@ struct Lifter
     std::vector<int> scopeStack;
     int scopeCounter = 0;
     std::vector<StmtP>* out = nullptr;
+    std::map<int, int> declaredIn; // scope id -> locals declared in it so far (Luau allows 200 active ones)
     std::map<int, int> loopEnds; // header idx -> back jump idx
     std::set<int> loopBackJumps;
     int exprRegionReg = -1;
@@ -1030,6 +1292,7 @@ struct Lifter
         int nameCounter;
         std::set<std::string> used;
         std::optional<Escape> pendingEscape;
+        std::map<int, int> declaredIn;
     };
 
     Lifter(const Module& module, const Proto& proto, const LiftOptions& opts, std::vector<std::string> upvals, NameContext* nameContext,
@@ -1067,7 +1330,7 @@ struct Lifter
 
     Snapshot snapshot() const
     {
-        return Snapshot{pending, vars, scopeStack, scopeCounter, names->counter, used, pendingEscape};
+        return Snapshot{pending, vars, scopeStack, scopeCounter, names->counter, used, pendingEscape, declaredIn};
     }
 
     void restore(const Snapshot& s)
@@ -1079,6 +1342,7 @@ struct Lifter
         names->counter = s.nameCounter;
         used = s.used;
         pendingEscape = s.pendingEscape;
+        declaredIn = s.declaredIn;
     }
 
     // ----- names and scopes -----
@@ -1153,6 +1417,7 @@ struct Lifter
     {
         int id = scopeStack.back();
         scopeStack.pop_back();
+        declaredIn.erase(id);
         for (int r = 0; r < int(vars.size()); ++r)
             if (vars[r].scope == id)
                 clearVar(r);
@@ -1172,6 +1437,20 @@ struct Lifter
             if (up == name)
                 return;
         used.erase(name);
+    }
+
+    // locals the printed code has in scope at this point (each takes a register until its block ends)
+    int activeLocals() const
+    {
+        auto at = declaredIn.find(0);
+        int n = at == declaredIn.end() ? 0 : at->second;
+        for (int id : scopeStack)
+        {
+            auto it = declaredIn.find(id);
+            if (it != declaredIn.end())
+                n += it->second;
+        }
+        return n;
     }
 
     bool hasVar(int reg) const
@@ -1290,6 +1569,7 @@ struct Lifter
                 for (int r : pendingOrder())
                     if (pending[r] && exprReadsName(pending[r]->expr, name))
                         materialize(r);
+            declaredIn[currentScope()] += std::max<int>(1, int(s->names.size()));
         }
 
         // `local x` immediately followed by `x = value` is one declaration (unless the value reads the
@@ -1729,7 +2009,8 @@ struct Lifter
         // again) starts a new variable when that variable belongs to this block and no closure shares it:
         // the register only got reused. Treating it as an assignment keeps the old variable alive forever,
         // which forces flushes (and truncated multi-value calls) that the source never had.
-        if (!dl && hasVar(reg) && vars[reg].scope == currentScope() && !vars[reg].byRef && useFrom < 0 && !an.liveAt(defIdx, reg))
+        if (!dl && hasVar(reg) && vars[reg].scope == currentScope() && !vars[reg].byRef && useFrom < 0 && !an.liveAt(defIdx, reg) &&
+            an.insns[defIdx].op != LOP_MOVE && (nresults != 1 || activeLocals() < 150))
             clearVar(reg);
 
         Analysis::UseInfo info = useFrom >= 0 ? an.countUsesFrom(useFrom, reg, false) : an.countUses(defIdx, reg);
@@ -4251,6 +4532,7 @@ FunctionP liftModule(const Module& original, const LiftOptions& options)
     if (!renames.empty())
         renameAll(*main, renames);
 
+    scopeLocals(main);
     return main;
 }
 
