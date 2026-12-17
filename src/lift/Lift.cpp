@@ -1678,8 +1678,13 @@ struct Lifter
         if (isUncondJump(last.op) || isCondJump(last.op) || !an.defsReg(target - 1, reg))
             return false;
         for (int k = j + 1; k < target; ++k)
-            if (!isSimpleInsn(an.insns[k]) && !isCondJump(an.insns[k].op))
+        {
+            const Insn& in = an.insns[k];
+            // `LOADB Rx b +1` materializes a comparison result inside the expression
+            bool boolSkip = in.op == LOP_LOADB && in.c != 0 && an.targetIdx(k) > k && an.targetIdx(k) <= target;
+            if (!isSimpleInsn(in) && !isCondJump(in.op) && !boolSkip)
                 return false;
+        }
         return true;
     }
 
@@ -3417,6 +3422,26 @@ struct Lifter
         return result;
     }
 
+    // Boolean materialization with jumps straight to the join: the value at the join is whatever reg held
+    // when the jump was taken. The condition treats it as the literal joinIsTrue, which is only right if
+    // reg was last set to that literal (before the chain, or by a LOADB in an earlier block's setup).
+    bool joinJumpsCarryLiteral(const ChainCands& cands, const ChainPrefix& prefix, int reg, int join, bool joinIsTrue, bool preloaded) const
+    {
+        std::optional<bool> current;
+        if (preloaded && pending[reg])
+            current = pending[reg]->expr->kind == ExprKind::True;
+        for (int j = 0; j < prefix.count; ++j)
+        {
+            const ChainBlock& blk = cands.blocks[j];
+            for (int k = blk.start; k < blk.jump; ++k)
+                if (an.defsReg(k, reg))
+                    current = an.insns[k].op == LOP_LOADB && an.insns[k].c == 0 ? std::optional<bool>(an.insns[k].b != 0) : std::nullopt;
+            if (an.targetIdx(blk.jump) == join && (!current || *current != joinIsTrue))
+                return false;
+        }
+        return true;
+    }
+
     void materializeImpureReadsIn(const ChainCands& cands, size_t firstBlock)
     {
         if (cands.blocks.empty())
@@ -3670,7 +3695,7 @@ struct Lifter
                         trueSet.insert(F);
                     if (preloaded && pending[reg]->expr->kind == ExprKind::True)
                         trueSet.insert(join);
-                    if (chainExpressible(cands, prefix, trueSet))
+                    if (chainExpressible(cands, prefix, trueSet) && joinJumpsCarryLiteral(cands, prefix, reg, join, trueSet.count(join) != 0, preloaded))
                     {
                         if (preloaded)
                             pending[reg].reset();
