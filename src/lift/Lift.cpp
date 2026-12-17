@@ -2729,6 +2729,27 @@ struct Lifter
         return std::find(joinStack.begin(), joinStack.end(), target) != joinStack.end();
     }
 
+    // A jump from inside [.., end) to the join of an enclosing if may be printed as "run to the end of this
+    // range" only when falling off the end really goes to that join: the instruction at end is (a chain
+    // of) unconditional jumps to it. Otherwise the jump skips code the fallthrough runs (a trailing
+    // break of the enclosing branch, for example).
+    bool jumpToJoinIsFallthrough(int end, int target) const
+    {
+        if (!isJoinTarget(target))
+            return false;
+        int pos = end;
+        for (int steps = 0; steps < 16 && pos >= 0 && pos < int(an.insns.size()); ++steps)
+        {
+            if (pos == target)
+                return true;
+            const Insn& in = an.insns[pos];
+            if ((in.op != LOP_JUMP && in.op != LOP_JUMPX) || in.jumpTarget < 0)
+                return false;
+            pos = an.targetIdx(pos);
+        }
+        return pos == target;
+    }
+
     // Lift [i, stop) as `if not flag then ... end`.
     void liftSkippedRegion(int i, int stop, LoopCtx* ctx, const std::string& flag)
     {
@@ -2826,7 +2847,7 @@ struct Lifter
                     ctx->sawContinue = true;
                     emit(mkStmt(StmtKind::Continue));
                 }
-                else if ((target == end || isJoinTarget(target)) && i + 1 == end)
+                else if ((target == end || jumpToJoinIsFallthrough(end, target)) && i + 1 == end)
                 {
                     // jump to the end of this range or to the join of an enclosing if: nothing to do
                 }
@@ -3309,6 +3330,7 @@ struct Lifter
     {
         int start; // first instruction of the block (setup instructions)
         int jump;  // the conditional jump that ends it
+        bool always = false; // an unconditional forward JUMP ending the chain (`or nil`, `and false`)
     };
 
     struct ChainPrefix
@@ -3353,6 +3375,14 @@ struct Lifter
                 int k = cursor;
                 while (k < limit && isSimpleInsn(an.insns[k]))
                     k++;
+                // a constant operand that is never true (`... or nil`) compiles to a plain jump to the false target:
+                // it ends the chain like a condition that always jumps
+                if (k == cursor && cursor != start && k < limit && an.insns[k].op == LOP_JUMP && an.insns[k].jumpTarget >= 0 &&
+                    an.targetIdx(k) > k + 1)
+                {
+                    result.blocks.push_back(ChainBlock{cursor, k, true});
+                    break;
+                }
                 if (k >= limit || !isCondJump(an.insns[k].op))
                     break;
 
@@ -3513,7 +3543,7 @@ struct Lifter
             const ChainBlock& blk = cands.blocks[j];
             for (int k = blk.start; k < blk.jump; ++k)
                 liftSimple(k);
-            jumpConds.push_back(jumpCondition(blk.jump));
+            jumpConds.push_back(blk.always ? mkExpr(ExprKind::True) : jumpCondition(blk.jump));
             targets.push_back(an.targetIdx(blk.jump));
             starts.push_back(blk.start);
         }
@@ -3823,7 +3853,7 @@ struct Lifter
 
         // the false edge goes straight to the join of an enclosing if (the compiler shortcuts through
         // the enclosing branch's trailing jump): the then body simply runs to the end of this range
-        if (F > end && isJoinTarget(F))
+        if (F > end && jumpToJoinIsFallthrough(end, F))
             F = end;
 
         if (F < S || F > end)
@@ -3865,7 +3895,7 @@ struct Lifter
                 thenEnd = F - 1;
                 elseEnd = T;
             }
-            else if (T > end && isJoinTarget(T))
+            else if (T > end && jumpToJoinIsFallthrough(end, T))
             {
                 // nested inside another if's branch: jumping to the outer join ends this branch too
                 thenEnd = F - 1;
