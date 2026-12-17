@@ -3150,8 +3150,44 @@ struct Lifter
     // that may invoke a metamethod) that was computed before the region must not be folded into it, or
     // it would only be evaluated conditionally: such values become locals first, then the region is
     // lifted again.
+    // Cheap structural test before a speculative liftValueRegion: an expression region ends by writing
+    // reg, contains no loops or returns, and only jumps within itself. Without it every `if x then ... end`
+    // body was lifted speculatively first, which is exponential in the nesting depth.
+    bool couldBeValueRegion(int begin, int end, int reg) const
+    {
+        if (begin >= end || !an.defsReg(end - 1, reg) || isCondJump(an.insns[end - 1].op) || isUncondJump(an.insns[end - 1].op))
+            return false;
+        for (int k = begin; k < end; ++k)
+        {
+            const Insn& in = an.insns[k];
+            switch (in.op)
+            {
+            case LOP_RETURN:
+            case LOP_FORNPREP:
+            case LOP_FORNLOOP:
+            case LOP_FORGPREP:
+            case LOP_FORGPREP_NEXT:
+            case LOP_FORGPREP_INEXT:
+            case LOP_FORGLOOP:
+            case LOP_JUMPBACK:
+                return false;
+            default:
+                break;
+            }
+            if (in.jumpTarget >= 0)
+            {
+                int t = an.targetIdx(k);
+                if (t <= k || t > end)
+                    return false;
+            }
+        }
+        return true;
+    }
+
     // held: a value of reg that the caller took out of the pending state and evaluates before the region
     // (the left operand of and/or); it is materialized too when it was computed before an absorbed value.
+    // The region is lifted once: on success its effects on the lifter state are kept (the value is taken out
+    // of reg), on failure the state is restored. Callers combining several regions snapshot first.
     std::optional<ExprP> liftValueRegion(int begin, int end, int reg, LoopCtx* ctx, Pending* held = nullptr)
     {
         std::vector<int> absorbed;
@@ -3243,41 +3279,13 @@ struct Lifter
                 result = pending[reg]->expr;
         }
 
+        if (result)
+        {
+            pending[reg].reset();
+            return result;
+        }
         restore(snap);
         return result;
-    }
-
-    // Lift a region that liftValueRegion already accepted, consuming its inputs from the live state.
-    ExprP liftValueRegionForReal(int begin, int end, int reg, LoopCtx* ctx, const ExprP& fallback)
-    {
-        Snapshot snap = snapshot();
-        int savedRegion = exprRegionReg;
-        exprRegionReg = reg;
-
-        std::vector<StmtP> scratch;
-        std::vector<StmtP>* saved = out;
-        out = &scratch;
-        bool ok = true;
-        try
-        {
-            liftRange(begin, end, ctx);
-        }
-        catch (const LiftError&)
-        {
-            ok = false;
-        }
-        out = saved;
-        exprRegionReg = savedRegion;
-
-        if (ok && scratch.empty() && pending[reg])
-        {
-            ExprP value = pending[reg]->expr;
-            pending[reg].reset();
-            return value;
-        }
-
-        restore(snap);
-        return fallback;
     }
 
     struct ChainBlock
@@ -3594,7 +3602,7 @@ struct Lifter
             if (target > idx + 1 && target <= end)
             {
                 bool trailingJump = isUncondJump(an.insns[target - 1].op) || (an.insns[target - 1].op == LOP_JUMPIF && an.insns[target - 1].a == reg);
-                if (!trailingJump)
+                if (!trailingJump && couldBeValueRegion(idx + 1, target, reg))
                 {
                     // take e1 out first: the region overwrites the register and would otherwise flush it
                     Pending lhsPending = *pending[reg];
@@ -3676,15 +3684,15 @@ struct Lifter
                 int T = an.targetIdx(F - 1);
                 if (T > F && T <= end)
                 {
+                    Snapshot beforeValues = snapshot();
                     std::optional<ExprP> e2 = liftValueRegion(S, F - 1, reg, ctx);
                     std::optional<ExprP> e3 = e2 ? liftValueRegion(F, T, reg, ctx) : std::nullopt;
                     if (e2 && e3)
                     {
-                        ExprP v2 = liftValueRegionForReal(S, F - 1, reg, ctx, *e2);
-                        ExprP v3 = liftValueRegionForReal(F, T, reg, ctx, *e3);
-                        def(reg, mkOrValue(mkAndValue(chain.cond, v2), v3), T - 1, std::string(), 1, T);
+                        def(reg, mkOrValue(mkAndValue(chain.cond, *e2), *e3), T - 1, std::string(), 1, T);
                         return T;
                     }
+                    restore(beforeValues);
                 }
             }
 
@@ -3719,8 +3727,7 @@ struct Lifter
                     std::optional<ExprP> e2 = liftValueRegion(S, F, reg, ctx);
                     if (e2)
                     {
-                        ExprP v2 = liftValueRegionForReal(S, F, reg, ctx, *e2);
-                        ExprP value = orForm ? mkOrValue(negate(chain.cond), v2) : mkAndValue(chain.cond, v2);
+                        ExprP value = orForm ? mkOrValue(negate(chain.cond), *e2) : mkAndValue(chain.cond, *e2);
                         def(reg, value, F - 1, std::string(), 1, F);
                         return F;
                     }
