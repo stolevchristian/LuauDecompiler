@@ -1,6 +1,8 @@
 #include "emit/Emit.h"
 
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -337,7 +339,11 @@ std::string emitExpr(const ExprP& e)
         }
         return formatNumber(e->number);
     case ExprKind::Integer:
-        return std::to_string((long long)e->integer);
+        // integer literals carry the `i` suffix (without it they would be numbers); the minimum has no
+        // decimal literal (its magnitude overflows), the hex form wraps to it
+        if (e->integer == INT64_MIN)
+            return "0x8000000000000000i";
+        return std::to_string((long long)e->integer) + "i";
     case ExprKind::String:
         return quoteString(e->str);
     case ExprKind::Vector:
