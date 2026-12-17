@@ -1477,6 +1477,13 @@ struct Lifter
     std::vector<int> joinStack;          // join points of the if statements being lifted (jumps to them end the branch)
     std::optional<Escape> pendingEscape; // a loop body jumped past its exit; the enclosing ranges must skip to the target
     std::vector<std::string> escapeFlags; // flags declared at the top of the function for such jumps
+    // Targets of forward jumps that could not be structured (each left a `luaudec:` comment). When a
+    // function has any, it is lifted again with wrapRegions set: a statement whose lifting leaves such a
+    // jump is lifted instead inside a `repeat ... until true` that ends at the target, and the jump becomes
+    // `break` (loop unrolling turns the `break`s of a loop into jumps past every copy of its body).
+    std::vector<int> failedTargets;
+    int fallbacks = 0; // `luaudec:` comments emitted
+    bool wrapRegions = false;
 
     std::vector<std::optional<Pending>> pending;
     std::vector<VarInfo> vars;
@@ -1486,6 +1493,7 @@ struct Lifter
     std::map<int, int> declaredIn; // scope id -> locals declared in it so far (Luau allows 200 active ones)
     std::map<int, int> loopEnds; // header idx -> back jump idx
     std::set<int> loopBackJumps;
+    std::vector<bool> reachable; // per CFG block: reachable from the function entry
     int exprRegionReg = -1;
     std::vector<int> consuming; // registers consumed by the statement being built
 
@@ -1499,6 +1507,8 @@ struct Lifter
         std::set<std::string> used;
         std::optional<Escape> pendingEscape;
         std::map<int, int> declaredIn;
+        size_t failedCount;
+        int fallbacks;
     };
 
     Lifter(const Module& module, const Proto& proto, const LiftOptions& opts, std::vector<std::string> upvals, NameContext* nameContext,
@@ -1532,11 +1542,47 @@ struct Lifter
         }
         for (auto& kv : loopEnds)
             loopBackJumps.insert(kv.second);
+
+        reachable.assign(an.cfg.blocks.size(), false);
+        std::vector<int> work;
+        if (!an.cfg.blocks.empty())
+        {
+            reachable[0] = true;
+            work.push_back(0);
+        }
+        while (!work.empty())
+        {
+            int b = work.back();
+            work.pop_back();
+            for (const Edge& e : an.cfg.blocks[b].succs)
+                if (e.to >= 0 && e.to < int(reachable.size()) && !reachable[e.to])
+                {
+                    reachable[e.to] = true;
+                    work.push_back(e.to);
+                }
+        }
+
+        // A loop whose exit jump was threaded to a later bare RETURN leaves its own exit (a bare RETURN after
+        // the back jump) unreached, but isLoopExit maps that jump onto it: the `return` there is what the
+        // loop's `until`/`break` continues into, so it must be printed.
+        const int n = int(an.insns.size());
+        for (int k = 0; k + 1 < n; ++k)
+        {
+            if (an.insns[k].op != LOP_JUMPBACK || !reachable[an.cfg.blockOfInsn[k]] || !isBareReturn(k + 1))
+                continue;
+            for (int j = 0; j < k; ++j)
+                if (an.insns[j].jumpTarget >= 0 && an.targetIdx(j) > k + 1 && isBareReturn(an.targetIdx(j)) &&
+                    reachable[an.cfg.blockOfInsn[j]])
+                {
+                    reachable[an.cfg.blockOfInsn[k + 1]] = true;
+                    break;
+                }
+        }
     }
 
     Snapshot snapshot() const
     {
-        return Snapshot{pending, vars, scopeStack, scopeCounter, names->counter, used, pendingEscape, declaredIn};
+        return Snapshot{pending, vars, scopeStack, scopeCounter, names->counter, used, pendingEscape, declaredIn, failedTargets.size(), fallbacks};
     }
 
     void restore(const Snapshot& s)
@@ -1549,6 +1595,8 @@ struct Lifter
         used = s.used;
         pendingEscape = s.pendingEscape;
         declaredIn = s.declaredIn;
+        failedTargets.resize(std::min(failedTargets.size(), s.failedCount));
+        fallbacks = s.fallbacks;
     }
 
     // ----- names and scopes -----
@@ -1811,6 +1859,8 @@ struct Lifter
 
     void comment(const std::string& text)
     {
+        if (text.rfind("luaudec:", 0) == 0)
+            fallbacks++;
         pushStmt(mkComment(text));
     }
 
@@ -3263,6 +3313,25 @@ struct Lifter
         return target > ctx->breakTarget && isBareReturn(target) && isBareReturn(ctx->breakTarget);
     }
 
+    // Is [begin, end) empty or unreachable from the function entry (the dead `JUMP` the compiler leaves after
+    // `if c then ... else break end`, or code after a jump that constant folding made unconditional)?
+    bool allUnreachable(int begin, int end) const
+    {
+        for (int k = begin; k < end; ++k)
+            if (reachable[an.cfg.blockOfInsn[k]])
+                return false;
+        return true;
+    }
+
+    // Does an instruction in [begin, end) jump to target?
+    bool rangeJumpsTo(int begin, int end, int target) const
+    {
+        for (int k = begin; k < end; ++k)
+            if (an.insns[k].jumpTarget >= 0 && an.targetIdx(k) == target)
+                return true;
+        return false;
+    }
+
     bool jumpToJoinIsFallthrough(int end, int target) const
     {
         return isJoinTarget(target) && fallsThroughTo(end, target, 0);
@@ -3313,16 +3382,143 @@ struct Lifter
         if (ctx && esc.target >= ctx->breakTarget)
         {
             // the jump also leaves this loop
-            emit(makeIf(mkName(ExprKind::Local, esc.flag), {mkStmt(StmtKind::Break)}));
-            if (esc.target != ctx->breakTarget)
-                ctx->escape = esc; // the loop that contains this one re-raises it after its own statement
             pendingEscape.reset();
+            if (esc.target == ctx->breakTarget || !ctx->escape)
+            {
+                emit(makeIf(mkName(ExprKind::Local, esc.flag), {mkStmt(StmtKind::Break)}));
+                if (esc.target != ctx->breakTarget)
+                    ctx->escape = esc; // the loop that contains this one re-raises it after its own statement
+            }
+            else if (ctx->escape->target == esc.target)
+            {
+                // this loop already escapes to the same target under its own flag: set that one too
+                emit(makeIf(mkName(ExprKind::Local, esc.flag), escapeStmts(ctx, esc.target)));
+            }
+            else
+            {
+                // a loop escapes to one target only: the code after it could not skip to both
+                unsupported(i, "jumps past the loop exit to several targets");
+                emit(makeIf(mkName(ExprKind::Local, esc.flag), {mkStmt(StmtKind::Break)}));
+            }
             return i;
         }
 
         // inside a branch: the rest of the branch is skipped, the enclosing range continues the job
         liftSkippedRegion(i, end, ctx, esc.flag);
         return end;
+    }
+
+    // Can a jump to target leave the loop (or `repeat ... until true` block) of ctx through its escape flag?
+    // Only one target per loop: the code after the loop skips to it.
+    static bool canEscape(const LoopCtx* ctx, int target)
+    {
+        return ctx && target > ctx->breakTarget && (!ctx->escape || ctx->escape->target == target);
+    }
+
+    // `flag = true; break` for a jump past the exit of ctx's loop (canEscape holds).
+    std::vector<StmtP> escapeStmts(LoopCtx* ctx, int target)
+    {
+        if (!ctx->escape)
+        {
+            Escape esc;
+            esc.target = target;
+            esc.flag = newName("escaped");
+            used.insert(esc.flag);
+            escapeFlags.push_back(esc.flag);
+            ctx->escape = esc;
+        }
+        StmtP set = mkStmt(StmtKind::Assign);
+        set->targets.push_back(mkName(ExprKind::Local, ctx->escape->flag));
+        set->values.push_back(mkExpr(ExprKind::True));
+        return {set, mkStmt(StmtKind::Break)};
+    }
+
+    // Jump targets in [begin, end) that lie beyond exitIdx: a loop (or block) spanning the range leaves
+    // through them with its escape flag, so the values they carry need variables declared before it.
+    std::set<int> escapeTargetsIn(int begin, int end, int exitIdx) const
+    {
+        std::set<int> targets;
+        for (int k = begin; k < end; ++k)
+            if ((isUncondJump(an.insns[k].op) || isCondJump(an.insns[k].op)) && an.insns[k].jumpTarget >= 0 && an.targetIdx(k) > exitIdx)
+                targets.insert(an.targetIdx(k));
+        return targets;
+    }
+
+    // May [begin, target) become the body of `repeat ... until true`? Control must enter it only at begin:
+    // no jump from outside lands inside it, and nothing after it jumps back to begin.
+    bool singleEntryRegion(int begin, int target) const
+    {
+        for (int k = 0; k < int(an.insns.size()); ++k)
+        {
+            if (k >= begin && k < target)
+                continue;
+            if (an.insns[k].jumpTarget < 0)
+                continue;
+            int t = an.targetIdx(k);
+            if ((t > begin && t < target) || (k >= target && t == begin))
+                return false;
+        }
+        return true;
+    }
+
+    // Lift [begin, target) as `repeat ... until true`, where jumps to target become `break`. This is how
+    // the jumps of an unrolled loop's `break` (to the code after every copy of the body) are expressed.
+    int liftBreakRegion(int begin, int target, LoopCtx* outer)
+    {
+        beforeConstruct(begin, target);
+        declareLiveAtExit(begin, target, target);
+        beforeStatement();
+
+        LoopCtx ctx;
+        ctx.breakTarget = target;
+        StmtP s = mkStmt(StmtKind::Repeat);
+        s->expr = mkExpr(ExprKind::True);
+        liftBlock(begin, target, &ctx, s->body);
+        finishLoop(ctx, s);
+        return target;
+    }
+
+    // Lift the construct starting at i with lift(), which returns the index after it. In a function that
+    // has unstructured jumps (wrapRegions), a construct that leaves a jump to a point T inside this range
+    // unstructured is lifted again as part of `repeat ... until true` spanning [i, T).
+    template<typename F>
+    int liftWrapping(int i, int end, LoopCtx* ctx, F&& lift)
+    {
+        if (!wrapRegions)
+            return lift();
+
+        Snapshot snap = snapshot();
+        std::vector<StmtP>* dest = out;
+        size_t outSize = dest->size();
+        StmtP last = outSize ? dest->back() : nullptr;
+        std::vector<ExprP> lastValues = last ? last->values : std::vector<ExprP>{};
+        size_t flagCount = escapeFlags.size();
+        std::optional<LoopCtx> savedCtx = ctx ? std::optional<LoopCtx>(*ctx) : std::nullopt;
+
+        int next = lift();
+
+        std::set<int> candidates;
+        for (size_t k = snap.failedCount; k < failedTargets.size(); ++k)
+        {
+            int t = failedTargets[k];
+            // a jump to the break target of ctx failed despite being a break: wrapping again cannot help
+            if (t > i && t <= end && !(ctx && t == ctx->breakTarget))
+                candidates.insert(t);
+        }
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it)
+        {
+            if (!singleEntryRegion(i, *it))
+                continue;
+            restore(snap);
+            dest->resize(outSize);
+            if (last)
+                last->values = lastValues;
+            escapeFlags.resize(flagCount);
+            if (ctx)
+                *ctx = *savedCtx;
+            return liftBreakRegion(i, *it, ctx);
+        }
+        return next;
     }
 
     void liftRange(int begin, int end, LoopCtx* ctx)
@@ -3338,11 +3534,22 @@ struct Lifter
                 continue;
             }
 
+            // unreachable code (dead jumps after `if c then else break end`, code that constant folding cut
+            // off) never runs: printing it could put statements after a break or return
+            if (!reachable[an.cfg.blockOfInsn[i]])
+            {
+                i++;
+                continue;
+            }
+
             auto loop = loopEnds.find(i);
             if (loop != loopEnds.end() && loop->second < end)
             {
-                liftLoop(i, loop->second, ctx);
-                i = loop->second + 1;
+                int back = loop->second;
+                i = liftWrapping(i, end, ctx, [&] {
+                    liftLoop(i, back, ctx);
+                    return back + 1;
+                });
                 continue;
             }
 
@@ -3350,17 +3557,17 @@ struct Lifter
 
             if (in.op == LOP_FORNPREP)
             {
-                i = liftNumFor(i, end);
+                i = liftWrapping(i, end, ctx, [&] { return liftNumFor(i, end); });
                 continue;
             }
             if (in.op == LOP_FORGPREP || in.op == LOP_FORGPREP_NEXT || in.op == LOP_FORGPREP_INEXT)
             {
-                i = liftGenFor(i, end);
+                i = liftWrapping(i, end, ctx, [&] { return liftGenFor(i, end); });
                 continue;
             }
             if (isCondJump(in.op))
             {
-                i = liftIf(i, end, ctx);
+                i = liftWrapping(i, end, ctx, [&] { return liftIf(i, end, ctx); });
                 if (ctx && ctx->sawUntil)
                     return;
                 continue;
@@ -3370,9 +3577,10 @@ struct Lifter
                 if (in.op == LOP_LOADB)
                     liftSimple(i);
                 int target = an.targetIdx(i);
-                if (target == i + 1)
+                if (target > i && target <= end && allUnreachable(i + 1, target))
                 {
-                    // jump to the next instruction (left behind by loop unrolling): no effect
+                    // jump to the next reachable instruction (left behind by loop unrolling, or over the dead
+                    // jump that follows `if c then else break end`): no effect
                 }
                 else if (isLoopExit(ctx, target))
                     emit(mkStmt(StmtKind::Break));
@@ -3381,27 +3589,15 @@ struct Lifter
                     ctx->sawContinue = true;
                     emit(mkStmt(StmtKind::Continue));
                 }
-                else if ((target == end || jumpToJoinIsFallthrough(end, target)) && i + 1 == end)
+                else if ((target == end || jumpToJoinIsFallthrough(end, target)) && allUnreachable(i + 1, end))
                 {
                     // jump to the end of this range or to the join of an enclosing if: nothing to do
                 }
-                else if (ctx && target > ctx->breakTarget && (!ctx->escape || ctx->escape->target == target))
+                else if (canEscape(ctx, target))
                 {
                     // leaving the loop to a point past its exit (an inlined return): flag it and break
-                    if (!ctx->escape)
-                    {
-                        Escape esc;
-                        esc.target = target;
-                        esc.flag = newName("escaped");
-                        used.insert(esc.flag);
-                        escapeFlags.push_back(esc.flag);
-                        ctx->escape = esc;
-                    }
-                    StmtP set = mkStmt(StmtKind::Assign);
-                    set->targets.push_back(mkName(ExprKind::Local, ctx->escape->flag));
-                    set->values.push_back(mkExpr(ExprKind::True));
-                    emit(set);
-                    emit(mkStmt(StmtKind::Break));
+                    for (const StmtP& s : escapeStmts(ctx, target))
+                        emit(s);
                 }
                 else if (target > i && target <= end)
                 {
@@ -3411,7 +3607,11 @@ struct Lifter
                     comment("luaudec: unstructured forward jump to pc " + std::to_string(in.jumpTarget) + " (pc " + std::to_string(in.pc) + ")");
                 }
                 else
+                {
+                    if (target > i)
+                        failedTargets.push_back(target);
                     unsupported(i, "unstructured jump");
+                }
                 i++;
                 continue;
             }
@@ -3488,6 +3688,23 @@ struct Lifter
         }
     }
 
+    // Like declareLiveAfter for a loop (or block) spanning [begin, end) that exits to exitIdx, also
+    // counting values carried by escapes past the exit (`flag = true; break`).
+    void declareLiveAtExit(int begin, int end, int exitIdx, const std::set<int>& exclude = {})
+    {
+        std::set<int> escapes = escapeTargetsIn(begin, end, exitIdx);
+        for (int r : an.writtenIn(begin, end))
+        {
+            if (exclude.count(r))
+                continue;
+            bool live = an.liveAt(exitIdx, r);
+            for (int t : escapes)
+                live = live || an.liveAt(t, r);
+            if (live)
+                declareBefore(r, false, exitIdx);
+        }
+    }
+
     void liftLoop(int headerIdx, int backIdx, LoopCtx* outer)
     {
         int exitIdx = backIdx + 1;
@@ -3496,10 +3713,7 @@ struct Lifter
         std::set<int> written = an.writtenIn(headerIdx, exitIdx);
         // jumps past the exit (inlined returns) become `escaped = true; break`: values they carry to their
         // target need a variable that outlives the loop, like values carried to the exit
-        std::set<int> escapeTargets;
-        for (int k = headerIdx; k < backIdx; ++k)
-            if (isUncondJump(an.insns[k].op) && an.insns[k].jumpTarget >= 0 && an.targetIdx(k) > exitIdx)
-                escapeTargets.insert(an.targetIdx(k));
+        std::set<int> escapeTargets = escapeTargetsIn(headerIdx, backIdx, exitIdx);
         for (int r : written)
         {
             bool liveAtEscape = false;
@@ -3626,7 +3840,7 @@ struct Lifter
 
         std::set<int> exclude = {base, base + 1, base + 2, varReg};
         beforeConstruct(idx, exitIdx);
-        declareLiveAfter(bodyBegin, loopIdx, exitIdx, exclude);
+        declareLiveAtExit(bodyBegin, loopIdx, exitIdx, exclude);
         declareLoopCarried(bodyBegin, loopIdx, exclude);
         beforeStatement();
 
@@ -3712,7 +3926,7 @@ struct Lifter
             exclude.insert(r);
 
         beforeConstruct(idx, exitIdx);
-        declareLiveAfter(idx + 1, loopIdx, exitIdx, exclude);
+        declareLiveAtExit(idx + 1, loopIdx, exitIdx, exclude);
         declareLoopCarried(idx + 1, loopIdx, exclude);
         beforeStatement();
 
@@ -4408,7 +4622,9 @@ struct Lifter
         }
 
         // the false edge goes back to the loop header: if not cond then continue end
-        if (ctx && (F == ctx->headerIdx || (F == ctx->continueTarget && F < S)))
+        // (a forward jump to the loop's continue point is one only when it leaves the current range: one
+        // to the end of the range is an ordinary if at the end of the body)
+        if (ctx && (F == ctx->headerIdx || (F == ctx->continueTarget && (F < S || F > end))))
         {
             ctx->sawContinue = true;
             emit(makeIf(negate(chain.cond), {mkStmt(StmtKind::Continue)}));
@@ -4428,8 +4644,17 @@ struct Lifter
         if (F > end && jumpToJoinIsFallthrough(end, F))
             F = end;
 
+        // the false edge leaves the loop to a point past its exit: if not cond then flag = true; break end
+        if (F > end && canEscape(ctx, F))
+        {
+            emit(makeIf(negate(chain.cond), escapeStmts(ctx, F)));
+            return S;
+        }
+
         if (F < S || F > end)
         {
+            if (F > S)
+                failedTargets.push_back(F);
             // cannot express the false edge: keep the condition on the rest of the range so the true
             // path at least stays correct, and say so
             unsupported(idx, "conditional jump leaves the current block");
@@ -4450,10 +4675,12 @@ struct Lifter
         {
             int T = an.targetIdx(F - 1);
             bool emptyThen = F - 1 == S;
-            if (ctx && isDeadJump(F - 1) && T == ctx->breakTarget)
+            if (isDeadJump(F - 1) && ((ctx && T == ctx->breakTarget) || rangeJumpsTo(S, F - 1, F)))
             {
-                // an unreachable jump to the loop exit is the else body of a nested `if c then else break end`
-                // (the condition jumps to the exit directly), not a trailing break of this branch
+                // an unreachable jump to the loop exit (or past the copies of an unrolled loop, when the
+                // branch itself jumps to F) is the else body of a nested `if c then else break end` (the
+                // condition jumps to the exit directly), not a trailing jump of this branch: there is no
+                // else branch starting at F
                 thenEnd = F - 1;
             }
             else if (ctx && T == ctx->breakTarget)
@@ -4604,9 +4831,27 @@ FunctionP Lifter::liftProto(const Module& m, const Proto& p, const LiftOptions& 
 {
     try
     {
-        Lifter lifter(m, p, options, std::move(upvals), names, inherited);
+        Lifter lifter(m, p, options, upvals, names, inherited);
         lifter.selfParam = selfParam;
-        return lifter.liftFunction();
+        FunctionP fn = lifter.liftFunction();
+        if (lifter.failedTargets.empty())
+            return fn;
+
+        // unstructured forward jumps: lift again, wrapping the statements they leave in `repeat ... until true`,
+        // and keep that version when it has fewer fallbacks
+        try
+        {
+            Lifter retry(m, p, options, std::move(upvals), names, inherited);
+            retry.selfParam = selfParam;
+            retry.wrapRegions = true;
+            FunctionP wrapped = retry.liftFunction();
+            if (retry.fallbacks < lifter.fallbacks)
+                return wrapped;
+        }
+        catch (const std::exception&)
+        {
+        }
+        return fn;
     }
     catch (const std::exception& e)
     {
@@ -4703,6 +4948,35 @@ void sanitizeDebugInfo(Module& m)
             }
         };
 
+        // A local whose range ended can still have its value read later: an inlined function's local holds
+        // the result the caller reads after the inlined body. A later local of the same name declared
+        // before that read would capture it (`local n = ...; local n = ...; print(n, n)`).
+        std::unique_ptr<Analysis> an;
+        bool analysisFailed = false;
+        auto readAfter = [&](const DebugLocal& o, const DebugLocal& l) {
+            if (!an && !analysisFailed)
+            {
+                try
+                {
+                    an = std::make_unique<Analysis>(m, p);
+                }
+                catch (const std::exception&)
+                {
+                    analysisFailed = true;
+                }
+            }
+            if (!an)
+                return false;
+            int start = insnIndexAtPc(an->insns, l.startpc);
+            if (start < 0)
+                return false;
+            // the register must still hold o's value: nothing writes it between o's end and l's start
+            for (int k = 0; k < start; ++k)
+                if (an->insns[k].pc >= o.endpc && an->defsReg(k, o.reg))
+                    return false;
+            return an->liveAt(start, o.reg);
+        };
+
         for (size_t i = 0; i < locals.size(); ++i)
         {
             DebugLocal& l = locals[i];
@@ -4711,6 +4985,8 @@ void sanitizeDebugInfo(Module& m)
             {
                 const DebugLocal& o = locals[j];
                 clash = o.name == l.name && o.reg != l.reg && o.startpc < l.endpc && l.startpc < o.endpc;
+                if (!clash && o.name == l.name && o.reg != l.reg && o.endpc <= l.startpc)
+                    clash = readAfter(o, l);
             }
             for (const auto& [name, pc] : globalReads)
                 if (name == l.name && l.startpc <= pc && pc < l.endpc)
