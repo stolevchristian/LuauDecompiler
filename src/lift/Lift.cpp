@@ -1504,7 +1504,12 @@ struct Lifter
     // Is a new write to the register an assignment to the variable it holds (rather than a temporary)?
     bool writeAssignsVar(int reg) const
     {
-        return hasStickyVar(reg) || (hasReusableVar(reg) && vars[reg].scope != currentScope());
+        if (hasStickyVar(reg) || (hasReusableVar(reg) && vars[reg].scope != currentScope()))
+            return true;
+        // Luau allows 200 active locals: past the budget, a register's new value reuses the variable the
+        // register holds (the register is overwritten, so the old value is gone anyway) instead of declaring
+        // yet another local. Not for a variable a closure shares, which would observe the write.
+        return hasReusableVar(reg) && !vars[reg].byRef && activeLocals() >= kLocalBudget;
     }
 
     // A variable a new write to the register may be an assignment to.
@@ -2010,7 +2015,7 @@ struct Lifter
         // the register only got reused. Treating it as an assignment keeps the old variable alive forever,
         // which forces flushes (and truncated multi-value calls) that the source never had.
         if (!dl && hasVar(reg) && vars[reg].scope == currentScope() && !vars[reg].byRef && useFrom < 0 && !an.liveAt(defIdx, reg) &&
-            an.insns[defIdx].op != LOP_MOVE && (nresults != 1 || activeLocals() < 150))
+            an.insns[defIdx].op != LOP_MOVE && (nresults != 1 || activeLocals() < kLocalBudget))
             clearVar(reg);
 
         Analysis::UseInfo info = useFrom >= 0 ? an.countUsesFrom(useFrom, reg, false) : an.countUses(defIdx, reg);
