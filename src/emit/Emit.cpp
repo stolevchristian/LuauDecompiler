@@ -61,7 +61,7 @@ int exprPrec(const Expr& e)
     case ExprKind::UnOp:
         return PrecUnary;
     case ExprKind::Number:
-        return (e.number < 0 || (e.number == 0 && std::signbit(e.number)) || std::isnan(e.number) || std::isinf(e.number)) ? PrecUnary : PrecPrimary;
+        return (e.number < 0 || (e.number == 0 && std::signbit(e.number)) || std::isinf(e.number)) ? PrecUnary : PrecPrimary;
     case ExprKind::Integer:
         return e.integer < 0 ? PrecUnary : PrecPrimary;
     case ExprKind::IfElse:
@@ -265,10 +265,11 @@ std::string quoteString(const std::string& s)
             out += "\\v";
             break;
         case 0:
-            out += "\\0";
-            // a following digit would extend the escape
+            // a following digit would extend a short escape: use the full three-digit form then
             if (i + 1 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '9')
-                out += "\\" + std::to_string(int(ch));
+                out += "\\000";
+            else
+                out += "\\0";
             break;
         default:
             if (ch < 32 || ch == 127)
@@ -291,7 +292,7 @@ std::string quoteString(const std::string& s)
 std::string formatNumber(double v)
 {
     if (std::isnan(v))
-        return "0/0";
+        return "(0/0)"; // parenthesized: the emitter treats number literals as atoms
     if (std::isinf(v))
         return v < 0 ? "-math.huge" : "math.huge";
 

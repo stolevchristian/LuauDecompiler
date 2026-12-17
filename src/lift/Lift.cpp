@@ -195,6 +195,51 @@ ExprP negate(const ExprP& e)
     return mkUnOp("not", e);
 }
 
+// Does e always evaluate to true or false (never another value)?
+bool isBooleanValued(const ExprP& e)
+{
+    switch (e->kind)
+    {
+    case ExprKind::True:
+    case ExprKind::False:
+        return true;
+    case ExprKind::UnOp:
+        return e->str == "not";
+    case ExprKind::BinOp:
+        if (e->str == "==" || e->str == "~=" || e->str == "<" || e->str == "<=" || e->str == ">" || e->str == ">=")
+            return true;
+        if (e->str == "and" || e->str == "or")
+            return isBooleanValued(e->a) && isBooleanValued(e->b);
+        return false;
+    default:
+        return false;
+    }
+}
+
+// mkAnd/mkOr simplify by truthiness and are only valid where the result is used as a condition.
+// The value forms keep the exact result: `x and true` is not `x` unless x is a boolean.
+ExprP mkAndValue(const ExprP& a, const ExprP& b)
+{
+    if (a->kind == ExprKind::True)
+        return b;
+    if (a->kind == ExprKind::False)
+        return a;
+    if (b->kind == ExprKind::True && isBooleanValued(a))
+        return a;
+    return mkBinOp("and", a, b);
+}
+
+ExprP mkOrValue(const ExprP& a, const ExprP& b)
+{
+    if (a->kind == ExprKind::False)
+        return b;
+    if (a->kind == ExprKind::True)
+        return a;
+    if (b->kind == ExprKind::False && isBooleanValued(a))
+        return a;
+    return mkBinOp("or", a, b);
+}
+
 ExprP mkAnd(const ExprP& a, const ExprP& b)
 {
     if (a->kind == ExprKind::True)
@@ -695,6 +740,8 @@ struct LoopCtx
     int continueTarget = -1; // insn index reached by `continue`
     int headerIdx = -1;      // first instruction of the loop
     bool untilAllowed = false;
+    std::vector<StmtP>* bodyOut = nullptr; // statement list of the loop body's top level
+    bool sawContinue = false;            // a `continue` targets this loop (rules out repeat/until)
     bool sawUntil = false;
     ExprP untilCond;
     std::optional<Escape> escape;
@@ -2647,7 +2694,10 @@ struct Lifter
                 else if (ctx && target == ctx->breakTarget)
                     emit(mkStmt(StmtKind::Break));
                 else if (ctx && (target == ctx->continueTarget || target == ctx->headerIdx))
+                    {
+                    ctx->sawContinue = true;
                     emit(mkStmt(StmtKind::Continue));
+                }
                 else if ((target == end || isJoinTarget(target)) && i + 1 == end)
                 {
                     // jump to the end of this range or to the join of an enclosing if: nothing to do
@@ -2776,7 +2826,7 @@ struct Lifter
         for (size_t i = cands.prefixes.size(); i-- > 0;)
         {
             const ChainPrefix& prefix = cands.prefixes[i];
-            if (!prefix.single() || prefix.falseTarget() != exitIdx || prefix.thenStart > backIdx)
+            if (!prefix.single() || prefix.falseTarget() != exitIdx || prefix.thenStart > backIdx || !chainExpressible(cands, prefix, {prefix.thenStart}))
                 continue;
 
             CondChain chain = buildCond(cands, prefix);
@@ -2789,6 +2839,7 @@ struct Lifter
 
         ctx.untilAllowed = true;
         std::vector<StmtP> body;
+        ctx.bodyOut = &body;
         liftBlock(headerIdx, backIdx, &ctx, body);
 
         if (ctx.sawUntil)
@@ -3247,8 +3298,15 @@ struct Lifter
         {
             if (starts[j] == t)
             {
-                ExprP inner = buildChain(conds, targets, starts, lo + 1, j, trueSet, false);
                 ExprP rest = buildChain(conds, targets, starts, j, hi, trueSet, fallIsTrue);
+                if (skipRegionExits(targets, starts, lo, j, hi, trueSet) == SkipExits::False)
+                {
+                    // the skipped blocks either exit false or reach block j: `(jc or reachesJ) and rest`
+                    ExprP reachesJ = buildChain(conds, targets, starts, lo + 1, j, {t}, true);
+                    return mkAnd(mkOr(jc, reachesJ), rest);
+                }
+                // the skipped blocks either reach a true target or block j: `(not jc and inner) or rest`
+                ExprP inner = buildChain(conds, targets, starts, lo + 1, j, trueSet, false);
                 return mkOr(mkAnd(negate(jc), inner), rest);
             }
         }
@@ -3256,6 +3314,69 @@ struct Lifter
         if (trueSet.count(t))
             return mkOr(jc, buildChain(conds, targets, starts, lo + 1, hi, trueSet, fallIsTrue));
         return mkAnd(negate(jc), buildChain(conds, targets, starts, lo + 1, hi, trueSet, fallIsTrue));
+    }
+
+    // Where the blocks (lo, j) skipped by block lo's jump to block j can go besides block j.
+    enum class SkipExits
+    {
+        None,  // only block j (or each other)
+        True,  // also true targets
+        False, // also false targets
+        Mixed, // both, or into the middle of the rest of the chain: not expressible without re-evaluation
+    };
+
+    SkipExits skipRegionExits(const std::vector<int>& targets, const std::vector<int>& starts, int lo, int j, int hi, const std::set<int>& trueSet) const
+    {
+        bool toTrue = false, toFalse = false;
+        for (int k = lo + 1; k < j; ++k)
+        {
+            int t = targets[k];
+            if (t == starts[j])
+                continue;
+            bool internal = false, intoRest = false;
+            for (int m = lo + 2; m < hi; ++m)
+                if (starts[m] == t)
+                    (m < j ? internal : intoRest) = true;
+            if (internal)
+                continue;
+            if (intoRest)
+                return SkipExits::Mixed;
+            (trueSet.count(t) ? toTrue : toFalse) = true;
+        }
+        if (toTrue && toFalse)
+            return SkipExits::Mixed;
+        return toTrue ? SkipExits::True : toFalse ? SkipExits::False : SkipExits::None;
+    }
+
+    // Can buildChain express the chain of this prefix exactly (each condition evaluated once)?
+    bool chainExpressible(const ChainCands& cands, const ChainPrefix& prefix, const std::set<int>& trueSet) const
+    {
+        std::vector<int> targets, starts;
+        for (int j = 0; j < prefix.count; ++j)
+        {
+            targets.push_back(an.targetIdx(cands.blocks[j].jump));
+            starts.push_back(cands.blocks[j].start);
+        }
+        return chainExpressible(targets, starts, 0, prefix.count, trueSet);
+    }
+
+    bool chainExpressible(const std::vector<int>& targets, const std::vector<int>& starts, int lo, int hi, const std::set<int>& trueSet) const
+    {
+        if (lo >= hi)
+            return true;
+        int t = targets[lo];
+        for (int j = lo + 1; j < hi; ++j)
+        {
+            if (starts[j] != t)
+                continue;
+            SkipExits exits = skipRegionExits(targets, starts, lo, j, hi, trueSet);
+            if (exits == SkipExits::Mixed)
+                return false;
+            bool innerOk = exits == SkipExits::False ? chainExpressible(targets, starts, lo + 1, j, {t})
+                                                     : chainExpressible(targets, starts, lo + 1, j, trueSet);
+            return innerOk && chainExpressible(targets, starts, j, hi, trueSet);
+        }
+        return chainExpressible(targets, starts, lo + 1, hi, trueSet);
     }
 
     int liftIf(int idx, int end, LoopCtx* ctx)
@@ -3323,15 +3444,18 @@ struct Lifter
                         trueSet.insert(F);
                     if (preloaded && pending[reg]->expr->kind == ExprKind::True)
                         trueSet.insert(join);
-                    if (preloaded)
-                        pending[reg].reset();
-                    CondChain chain = buildCond(cands, prefix, trueSet, an.insns[S].b != 0);
-                    def(reg, chain.cond, F, std::string(), 1, join);
-                    return join;
+                    if (chainExpressible(cands, prefix, trueSet))
+                    {
+                        if (preloaded)
+                            pending[reg].reset();
+                        CondChain chain = buildCond(cands, prefix, trueSet, an.insns[S].b != 0);
+                        def(reg, chain.cond, F, std::string(), 1, join);
+                        return join;
+                    }
                 }
             }
 
-            if (!prefix.single() || F > end)
+            if (!prefix.single() || F > end || !chainExpressible(cands, prefix, {prefix.thenStart}))
                 continue;
 
             // The value regions are checked after the condition consumed its operands, in program
@@ -3352,7 +3476,7 @@ struct Lifter
                     {
                         ExprP v2 = liftValueRegionForReal(S, F - 1, reg, ctx, *e2);
                         ExprP v3 = liftValueRegionForReal(F, T, reg, ctx, *e3);
-                        def(reg, mkOr(mkAnd(chain.cond, v2), v3), T - 1, std::string(), 1, T);
+                        def(reg, mkOrValue(mkAndValue(chain.cond, v2), v3), T - 1, std::string(), 1, T);
                         return T;
                     }
                 }
@@ -3390,7 +3514,7 @@ struct Lifter
                     if (e2)
                     {
                         ExprP v2 = liftValueRegionForReal(S, F, reg, ctx, *e2);
-                        ExprP value = orForm ? mkOr(negate(chain.cond), v2) : mkAnd(chain.cond, v2);
+                        ExprP value = orForm ? mkOrValue(negate(chain.cond), v2) : mkAndValue(chain.cond, v2);
                         def(reg, value, F - 1, std::string(), 1, F);
                         return F;
                     }
@@ -3404,7 +3528,7 @@ struct Lifter
 
         const ChainPrefix* chosen = nullptr;
         for (const ChainPrefix& prefix : cands.prefixes)
-            if (prefix.single())
+            if (prefix.single() && chainExpressible(cands, prefix, {prefix.thenStart}))
                 chosen = &prefix;
         if (!chosen)
         {
@@ -3417,7 +3541,7 @@ struct Lifter
         int F = chain.falseTarget;
 
         // repeat ... until cond: the chain falls through into the back jump and exits the loop
-        if (ctx && ctx->untilAllowed && S == end && F == ctx->breakTarget)
+        if (ctx && ctx->untilAllowed && out == ctx->bodyOut && !ctx->sawContinue && S == end && F == ctx->breakTarget)
         {
             ctx->sawUntil = true;
             ctx->untilCond = negate(chain.cond);
@@ -3434,6 +3558,7 @@ struct Lifter
         // the false edge goes back to the loop header: if not cond then continue end
         if (ctx && (F == ctx->headerIdx || (F == ctx->continueTarget && F < S)))
         {
+            ctx->sawContinue = true;
             emit(makeIf(negate(chain.cond), {mkStmt(StmtKind::Continue)}));
             return S;
         }
@@ -3482,6 +3607,7 @@ struct Lifter
             {
                 // `if c then continue end` rather than an if with an empty then and everything in the else
                 thenEnd = F - 1;
+                ctx->sawContinue = true;
                 tail = mkStmt(StmtKind::Continue);
             }
             else if (T > F && T <= end)
@@ -3498,6 +3624,7 @@ struct Lifter
             else if (ctx && (T == ctx->continueTarget || T == ctx->headerIdx))
             {
                 thenEnd = F - 1;
+                ctx->sawContinue = true;
                 tail = mkStmt(StmtKind::Continue);
             }
         }
