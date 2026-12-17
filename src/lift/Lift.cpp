@@ -3336,6 +3336,33 @@ struct Lifter
         int loopIdx = exitIdx - 1;
         int base = in.a;
 
+        // The compiler threads jumps: when the instruction after FORNLOOP is a JUMP, FORNPREP skips
+        // straight to that jump's target; when that JUMP led to a RETURN it is replaced by a copy of the
+        // RETURN. The loop then ends at the FORNLOOP that jumps back to the body, and the code right
+        // after it is the exit (equivalent to the FORNPREP target).
+        if (!(loopIdx > idx && loopIdx < int(an.insns.size()) && an.insns[loopIdx].op == LOP_FORNLOOP && an.insns[loopIdx].a == base))
+        {
+            for (int j = idx + 1; j < end && j < int(an.insns.size()); ++j)
+            {
+                const Insn& lp = an.insns[j];
+                if (lp.op != LOP_FORNLOOP || lp.a != base || an.targetIdx(j) != idx + 1)
+                    continue;
+                if (j + 1 <= end && j + 1 < int(an.insns.size()) && exitIdx < int(an.insns.size()))
+                {
+                    const Insn& after = an.insns[j + 1];
+                    const Insn& target = an.insns[exitIdx];
+                    bool threadedJump = isUncondJump(after.op) && an.targetIdx(j + 1) == exitIdx;
+                    bool copiedReturn = after.op == LOP_RETURN && target.op == LOP_RETURN && after.a == target.a && after.b == target.b;
+                    if (threadedJump || copiedReturn)
+                    {
+                        loopIdx = j;
+                        exitIdx = j + 1;
+                    }
+                }
+                break;
+            }
+        }
+
         if (loopIdx <= idx || an.insns[loopIdx].op != LOP_FORNLOOP || an.insns[loopIdx].a != base || exitIdx > end)
         {
             unsupported(idx, "malformed numeric for");
