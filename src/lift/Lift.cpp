@@ -1386,7 +1386,10 @@ struct Lifter
             isDecl = true;
         }
 
-        if (P.expr->kind == ExprKind::Function)
+        // `local function f` makes f visible inside its own body; a closure that is not self-recursive but
+        // reads an outer variable of the same name has to stay `local f = function`
+        bool readsOuterSameName = isDecl && P.expr->kind == ExprKind::Function && exprReadsName(P.expr, name);
+        if (P.expr->kind == ExprKind::Function && !readsOuterSameName)
         {
             // `local function f` for a declaration, `function f` for an assignment to an existing local
             StmtP s = mkStmt(isDecl ? StmtKind::LocalFunction : StmtKind::FunctionDecl);
@@ -1764,11 +1767,27 @@ struct Lifter
         {
             int reg = firstReg + i;
             dropPending(reg);
+            // same rules as def(): a debug local whose range ended no longer owns the register, and only a
+            // variable that is assignable (not captured by value, not a dead temporary) is reused
+            if (hasVar(reg) && vars[reg].debugEndPc <= an.insns[defIdx].pc)
+                clearVar(reg);
             const DebugLocal* dl = debugLocalForDef(reg, defIdx);
-            std::string name = dl ? dl->name : (hasVar(reg) && !dl ? vars[reg].name : newName());
-            if (!(hasVar(reg) && vars[reg].name == name))
+            bool assign = dl ? hasReusableVar(reg) && (vars[reg].name == dl->name || vars[reg].scope != currentScope())
+                             : writeAssignsVar(reg);
+            std::string name = assign ? vars[reg].name : dl ? dl->name : newName();
+            if (!assign)
                 allSame = false;
             names.push_back(name);
+        }
+        if (!allSame)
+        {
+            // one declaration for all of them: fresh names where a register's variable would be reused
+            for (int i = 0; i < count; ++i)
+            {
+                int reg = firstReg + i;
+                if (hasVar(reg) && vars[reg].name == names[i] && !debugLocalForDef(reg, defIdx))
+                    names[i] = newName();
+            }
         }
 
         beforeStatement();
@@ -1786,6 +1805,9 @@ struct Lifter
             {
                 s->names.push_back(names[i]);
                 setVar(reg, names[i], true);
+                if (const DebugLocal* dl = debugLocalForDef(reg, defIdx))
+                    if (dl->name == names[i])
+                        vars[reg].debugEndPc = dl->endpc;
             }
         }
         value->multret = true; // the call or vararg expands into all the declared names
