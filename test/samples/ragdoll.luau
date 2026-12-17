@@ -1,4 +1,5 @@
 --!nonstrict
+-- luaudec-test: compile-only
 -- Roblox CoreScript-style sample (decompile and recompile checks only; needs `game` to run).
 local Players = game:GetService("Players")
 local CoreGuiService = game:GetService("CoreGui")

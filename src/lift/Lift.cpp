@@ -1324,16 +1324,24 @@ struct Lifter
         }
     }
 
-    void beforeStatement()
+    // terminator: nothing may follow the statement in its block (return/break/continue)
+    void beforeStatement(bool terminator = false)
     {
         for (int r : pendingOrder())
-            if (pending[r] && needsFlush(*pending[r]))
+        {
+            if (!pending[r])
+                continue;
+            // an unused closure is kept as a declaration (discard() materializes it); after a terminator
+            // that declaration would be unreachable code, which does not compile
+            bool keptClosure = terminator && pending[r]->expr->kind == ExprKind::Function && pending[r]->method.empty();
+            if (keptClosure || needsFlush(*pending[r]))
                 materialize(r);
+        }
     }
 
     void emit(const StmtP& s)
     {
-        beforeStatement();
+        beforeStatement(s->kind == StmtKind::Return || s->kind == StmtKind::Break || s->kind == StmtKind::Continue);
         pushStmt(s);
     }
 
@@ -2632,7 +2640,11 @@ struct Lifter
                 if (in.op == LOP_LOADB)
                     liftSimple(i);
                 int target = an.targetIdx(i);
-                if (ctx && target == ctx->breakTarget)
+                if (target == i + 1)
+                {
+                    // jump to the next instruction (left behind by loop unrolling): no effect
+                }
+                else if (ctx && target == ctx->breakTarget)
                     emit(mkStmt(StmtKind::Break));
                 else if (ctx && (target == ctx->continueTarget || target == ctx->headerIdx))
                     emit(mkStmt(StmtKind::Continue));

@@ -1,3 +1,4 @@
+-- luaudec-test: compile-only
 -- Roblox-style script: exercises value-derived variable names. It cannot run under plain `luau`
 -- (no `game`), so it is only used for decompile and recompile checks.
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
