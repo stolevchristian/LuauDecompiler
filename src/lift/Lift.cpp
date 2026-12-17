@@ -3390,7 +3390,7 @@ struct Lifter
         forDepth++;
         liftRange(bodyBegin, loopIdx, &ctx);
         forDepth--;
-        flushAll();
+        flushFrom(bodyBegin); // values pending since before the loop stay pending after it
         popScope();
         out = saved;
 
@@ -3480,7 +3480,7 @@ struct Lifter
             s->names.push_back(name);
         }
         liftRange(idx + 1, loopIdx, &ctx);
-        flushAll();
+        flushFrom(idx + 1); // values pending since before the loop stay pending after it
         popScope();
         out = saved;
 
