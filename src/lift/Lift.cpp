@@ -1207,6 +1207,12 @@ struct Lifter
         return hasVar(reg) && vars[reg].sticky && !vars[reg].immutable;
     }
 
+    // Is a new write to the register an assignment to the variable it holds (rather than a temporary)?
+    bool writeAssignsVar(int reg) const
+    {
+        return hasStickyVar(reg) || (hasReusableVar(reg) && vars[reg].scope != currentScope());
+    }
+
     // A variable a new write to the register may be an assignment to.
     bool hasReusableVar(int reg) const
     {
@@ -1353,6 +1359,12 @@ struct Lifter
 
         std::string name = P.declName;
         bool isDecl = P.isDecl;
+        if (name.empty() && writeAssignsVar(reg))
+        {
+            // a value kept pending for a pattern that did not match: it is a write to the variable
+            name = vars[reg].name;
+            isDecl = false;
+        }
         if (name.empty())
         {
             if (P.expr->kind == ExprKind::Call || P.expr->kind == ExprKind::MethodCall)
@@ -1423,7 +1435,7 @@ struct Lifter
         {
             if (!pending[r] || pending[r]->defIdx < beginIdx)
                 continue;
-            if (needsFlush(*pending[r]))
+            if (needsFlush(*pending[r]) || writeAssignsVar(r))
                 materialize(r);
             else
                 discard(r);
@@ -1463,7 +1475,8 @@ struct Lifter
 
             // literals and references to variables the construct does not touch can stay folded,
             // unless the construct overwrites the register itself (a loop-carried value)
-            bool keep = P.declName.empty() && P.method.empty() && !written.count(r) &&
+            // (never for a real variable: its write has to happen before the construct)
+            bool keep = P.declName.empty() && P.method.empty() && !written.count(r) && !writeAssignsVar(r) &&
                         (isLiteral(P.expr) || (P.expr->kind == ExprKind::Local && !written.count(P.expr->reg)));
             if (keep)
                 continue;
@@ -1714,7 +1727,7 @@ struct Lifter
         {
             // stays pending; liftIf folds it into an and/or or boolean expression if the pattern matches
         }
-        else if (hasStickyVar(reg) || (hasReusableVar(reg) && vars[reg].scope != currentScope()))
+        else if (writeAssignsVar(reg))
         {
             // real locals, and any variable declared in an enclosing block, are assigned rather than redeclared
             P.declName = vars[reg].name;
