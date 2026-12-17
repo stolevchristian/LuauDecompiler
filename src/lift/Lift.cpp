@@ -784,6 +784,8 @@ struct VarInfo
     // end of the debug local range the name came from (inlined functions leave named locals whose
     // register is reused afterwards)
     uint32_t debugEndPc = 0xffffffffu;
+    // captured by reference by a closure: every write must stay an assignment the closure observes
+    bool byRef = false;
 };
 
 // A jump out of a loop to a point beyond its exit (typically an inlined `return`). It becomes
@@ -1717,6 +1719,14 @@ struct Lifter
         }
 
         const DebugLocal* dl = debugLocalForDef(reg, defIdx);
+
+        // without a debug name, a write to a register whose variable is dead here (its value is never read
+        // again) starts a new variable when that variable belongs to this block and no closure shares it:
+        // the register only got reused. Treating it as an assignment keeps the old variable alive forever,
+        // which forces flushes (and truncated multi-value calls) that the source never had.
+        if (!dl && hasVar(reg) && vars[reg].scope == currentScope() && !vars[reg].byRef && useFrom < 0 && !an.liveAt(defIdx, reg))
+            clearVar(reg);
+
         Analysis::UseInfo info = useFrom >= 0 ? an.countUsesFrom(useFrom, reg, false) : an.countUses(defIdx, reg);
 
         bool boolLiteral = P.expr->kind == ExprKind::True || P.expr->kind == ExprKind::False;
@@ -1935,6 +1945,8 @@ struct Lifter
                 name = ensureVar(cap.index);
                 if (cap.type == LCT_VAL)
                     vars[cap.index].immutable = true;
+                else if (cap.type == LCT_REF)
+                    vars[cap.index].byRef = true;
             }
             upnames.push_back(name);
         }

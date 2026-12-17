@@ -548,8 +548,20 @@ std::string emitStmt(const StmtP& s, int indent)
 std::string emitBlock(const std::vector<StmtP>& stmts, int indent)
 {
     std::string out;
+    bool first = true; // no statement yet in this block: Luau does not accept a leading `;`
     for (const StmtP& s : stmts)
-        out += emitStmt(s, indent);
+    {
+        std::string text = emitStmt(s, indent);
+        if (first)
+        {
+            size_t at = text.find_first_not_of(' ');
+            if (at != std::string::npos && text.compare(at, 2, ";(") == 0)
+                text.erase(at, 1);
+        }
+        if (s->kind != StmtKind::Comment)
+            first = false;
+        out += text;
+    }
     return out;
 }
 

@@ -77,7 +77,7 @@ for src in "${FILES[@]}"; do
         ref_out=""
         ref_rc=0
         if [ $compile_only -eq 0 ]; then
-            ref_out=$(timeout 20 "$LUAU" -O$O "$src" 2>&1 | tr -d '\r' | sed -E 's/\.luau:[0-9]+/.luau:N/g')
+            ref_out=$(timeout 20 "$LUAU" -O$O "$src" 2>&1 | tr -d '\r' | sed -E 's/\.luau:[0-9]+/.luau:N/g; s/0x[0-9a-fA-F]{8,}/0xADDR/g')
             ref_rc=${PIPESTATUS[0]}
         fi
         for G in $DEBUGS; do
@@ -88,8 +88,11 @@ for src in "${FILES[@]}"; do
                 report "$label" "original does not compile" "$(cat "$WORK/err.txt")"
                 continue
             fi
-            if ! timeout 20 "$LUAUDEC" --no-header "$bin" > "$dec" 2> "$WORK/err.txt"; then
-                report "$label" "luaudec failed (rc=$?)" "$(cat "$WORK/err.txt")"
+            timeout 20 "$LUAUDEC" --no-header "$bin" > "$dec" 2> "$WORK/err.txt"
+            rc=$?
+            # 3: decompiled with fallback comments (reported below)
+            if [ $rc -ne 0 ] && [ $rc -ne 3 ]; then
+                report "$label" "luaudec failed (rc=$rc)" "$(cat "$WORK/err.txt")"
                 continue
             fi
             if grep -q "luaudec:" "$dec"; then
@@ -101,7 +104,7 @@ for src in "${FILES[@]}"; do
                 continue
             fi
             if [ $compile_only -eq 0 ]; then
-                dec_out=$(timeout 20 "$LUAU" -O$O "$dec" 2>&1 | tr -d '\r' | sed -E "s#$dec#$src#g; s/\.luau:[0-9]+/.luau:N/g")
+                dec_out=$(timeout 20 "$LUAU" -O$O "$dec" 2>&1 | tr -d '\r' | sed -E "s#$dec#$src#g; s/\.luau:[0-9]+/.luau:N/g; s/0x[0-9a-fA-F]{8,}/0xADDR/g")
                 dec_rc=${PIPESTATUS[0]}
                 if [ "$ref_out" != "$dec_out" ] || [ "$ref_rc" != "$dec_rc" ]; then
                     report "$label" "output differs (rc $ref_rc vs $dec_rc)" "$(diff <(echo "$ref_out") <(echo "$dec_out"))"
