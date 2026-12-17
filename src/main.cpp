@@ -34,6 +34,9 @@ static void usage(const char* argv0)
     fprintf(stderr, "  --no-header   omit the comment banner at the top of decompiled output\n");
     fprintf(stderr, "  --roblox      decode Roblox opcode encoding (opcode byte * 227); detected automatically otherwise\n");
     fprintf(stderr, "  --standard    never apply the Roblox opcode decoding\n");
+    fprintf(stderr, "\n");
+    fprintf(stderr, "Exit status: 0 on success, 1 on error, 3 when part of the output could not be decompiled\n");
+    fprintf(stderr, "(those parts are emitted as `-- luaudec:` comments).\n");
 }
 
 // Do all instructions decode with the current opcode multiplier?
@@ -53,11 +56,28 @@ static bool instructionsDecode(const Module& m)
 
 // ----- JSON export (consumed by the web UI) -----
 
+// Length of the valid UTF-8 sequence starting at s[i], or 0 if the bytes there are not valid UTF-8.
+static size_t utf8Length(const std::string& s, size_t i)
+{
+    unsigned char lead = (unsigned char)s[i];
+    size_t len = (lead >= 0xc2 && lead <= 0xdf) ? 2 : (lead >= 0xe0 && lead <= 0xef) ? 3 : (lead >= 0xf0 && lead <= 0xf4) ? 4 : 0;
+    if (len == 0 || i + len > s.size())
+        return 0;
+    for (size_t k = 1; k < len; ++k)
+        if (((unsigned char)s[i + k] & 0xc0) != 0x80)
+            return 0;
+    unsigned char second = (unsigned char)s[i + 1];
+    if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0) || (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90))
+        return 0; // overlong, surrogate or out of range
+    return len;
+}
+
 static std::string jsonString(const std::string& s)
 {
     std::string out = "\"";
-    for (unsigned char ch : s)
+    for (size_t i = 0; i < s.size(); ++i)
     {
+        unsigned char ch = (unsigned char)s[i];
         switch (ch)
         {
         case '"':
@@ -76,7 +96,18 @@ static std::string jsonString(const std::string& s)
             out += "\\t";
             break;
         default:
-            if (ch < 0x20 || ch == 0x7f)
+            if (ch >= 0x80)
+            {
+                // valid UTF-8 passes through; any other byte (Luau strings hold arbitrary bytes) is written as
+                // the code point of the same value so the output stays valid JSON
+                if (size_t len = utf8Length(s, i))
+                {
+                    out.append(s, i, len);
+                    i += len - 1;
+                    break;
+                }
+            }
+            if (ch < 0x20 || ch >= 0x7f)
             {
                 char buf[8];
                 snprintf(buf, sizeof(buf), "\\u%04x", ch);
@@ -310,6 +341,7 @@ int main(int argc, char** argv)
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
+    int exitCode = 0;
     try
     {
         Module m = loadBytecodeFile(path);
@@ -369,6 +401,23 @@ int main(int argc, char** argv)
                 printf("-- // Decompilation took: %.2f ms\n\n", ms);
             }
             fputs(source.c_str(), stdout);
+
+            // functions or constructs that could not be lifted appear as `-- luaudec:` comments (string
+            // literals never start a line, their newlines are escaped)
+            size_t problems = 0;
+            for (size_t pos = 0; pos < source.size();)
+            {
+                size_t start = source.find_first_not_of(" \t", pos);
+                if (start != std::string::npos && source.compare(start, 12, "-- luaudec: ") == 0)
+                    problems++;
+                size_t next = source.find('\n', pos);
+                pos = next == std::string::npos ? source.size() : next + 1;
+            }
+            if (problems)
+            {
+                fprintf(stderr, "warning: %zu construct(s) could not be decompiled; see the luaudec: comments\n", problems);
+                exitCode = 3;
+            }
             break;
         }
         }
@@ -379,5 +428,5 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    return 0;
+    return exitCode;
 }
