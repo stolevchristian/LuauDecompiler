@@ -228,49 +228,91 @@ bool stmtsReadName(const std::vector<StmtP>& stmts, const std::string& name)
 // and groups of those runs are wrapped in `do ... end`. Nothing outside a group can see its locals, so
 // the wrapping changes no meaning.
 
-static void collectNames(const ExprP& e, std::set<std::string>& out);
-static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out);
+// Names of the locals and upvalues an expression or statements reference, leaving out those that refer to
+// a local declared inside them (a nested function's parameters, a loop's variables, a nested block's own
+// locals from their declaration on).
+static void collectNames(const ExprP& e, std::set<std::string>& out, const std::set<std::string>& bound);
+static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out, std::set<std::string> bound);
 
-static void collectNames(const ExprP& e, std::set<std::string>& out)
+static void collectFunctionNames(const FunctionP& fn, std::set<std::string>& out, std::set<std::string> bound)
+{
+    if (!fn)
+        return;
+    bound.insert(fn->params.begin(), fn->params.end());
+    collectNames(fn->body, out, std::move(bound));
+}
+
+static void collectNames(const ExprP& e, std::set<std::string>& out, const std::set<std::string>& bound)
 {
     if (!e)
         return;
-    if (e->kind == ExprKind::Local || e->kind == ExprKind::Upvalue)
+    if ((e->kind == ExprKind::Local || e->kind == ExprKind::Upvalue) && !bound.count(e->str))
         out.insert(e->str);
-    collectNames(e->a, out);
-    collectNames(e->b, out);
+    collectNames(e->a, out, bound);
+    collectNames(e->b, out, bound);
     for (const ExprP& arg : e->args)
-        collectNames(arg, out);
+        collectNames(arg, out, bound);
     for (const TableItem& item : e->items)
     {
-        collectNames(item.key, out);
-        collectNames(item.value, out);
+        collectNames(item.key, out, bound);
+        collectNames(item.value, out, bound);
     }
     if (e->func)
-        collectNames(e->func->body, out);
+        collectFunctionNames(e->func, out, bound);
 }
 
-static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out)
+static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out, std::set<std::string> bound)
 {
     for (const StmtP& s : stmts)
     {
         if (!s)
             continue;
         for (const ExprP& x : s->targets)
-            collectNames(x, out);
+            collectNames(x, out, bound);
         for (const ExprP& x : s->values)
-            collectNames(x, out);
-        collectNames(s->expr, out);
+            collectNames(x, out, bound);
+        if (s->kind == StmtKind::LocalFunction)
+            bound.insert(s->names.begin(), s->names.end());
+        if (s->kind != StmtKind::Repeat)
+            collectNames(s->expr, out, bound);
         if (s->func)
-            collectNames(s->func->body, out);
+            collectFunctionNames(s->func, out, bound);
         for (const IfClause& c : s->clauses)
         {
-            collectNames(c.cond, out);
-            collectNames(c.body, out);
+            collectNames(c.cond, out, bound);
+            collectNames(c.body, out, bound);
         }
-        collectNames(s->elseBody, out);
-        collectNames(s->body, out);
+        collectNames(s->elseBody, out, bound);
+        if (s->kind == StmtKind::Repeat)
+        {
+            // the until condition sees the body's locals
+            std::vector<StmtP> withCond = s->body;
+            StmtP cond = mkStmt(StmtKind::Call);
+            cond->expr = s->expr;
+            withCond.push_back(cond);
+            collectNames(withCond, out, bound);
+        }
+        else if (s->kind == StmtKind::NumFor || s->kind == StmtKind::GenFor)
+        {
+            std::set<std::string> inner = bound;
+            inner.insert(s->names.begin(), s->names.end());
+            collectNames(s->body, out, std::move(inner));
+        }
+        else
+            collectNames(s->body, out, bound);
+        if (s->kind == StmtKind::Local)
+            bound.insert(s->names.begin(), s->names.end());
     }
+}
+
+static void collectNames(const ExprP& e, std::set<std::string>& out)
+{
+    collectNames(e, out, std::set<std::string>());
+}
+
+static void collectNames(const std::vector<StmtP>& stmts, std::set<std::string>& out)
+{
+    collectNames(stmts, out, std::set<std::string>());
 }
 
 static int declaredBy(const StmtP& s)
@@ -278,6 +320,58 @@ static int declaredBy(const StmtP& s)
     if (s->kind == StmtKind::Local || s->kind == StmtKind::LocalFunction)
         return std::max<int>(1, int(s->names.size()));
     return 0;
+}
+
+// Reach of each statement of a block: the last statement referencing a local it declares (itself if it
+// declares none; n for the tail expression). Uses are resolved by name.
+static std::vector<int> reachOfDecls(const std::vector<StmtP>& block, const ExprP& tail)
+{
+    const int n = int(block.size());
+    // statements referencing each name, in order (n for the tail expression)
+    std::map<std::string, std::vector<int>> refsTo;
+    for (int j = 0; j < n; ++j)
+    {
+        std::set<std::string> refs;
+        collectNames(std::vector<StmtP>{block[j]}, refs);
+        for (const std::string& name : refs)
+            refsTo[name].push_back(j);
+    }
+    if (tail)
+    {
+        std::set<std::string> refs;
+        collectNames(tail, refs);
+        for (const std::string& name : refs)
+            refsTo[name].push_back(n);
+    }
+    // declarations of each name in this block: a later one shadows the earlier, so the earlier's uses
+    // end at the redeclaring statement (whose value may still read it)
+    std::map<std::string, std::vector<int>> declsOf;
+    for (int j = 0; j < n; ++j)
+        if (block[j]->kind == StmtKind::Local || block[j]->kind == StmtKind::LocalFunction)
+            for (const std::string& name : block[j]->names)
+                declsOf[name].push_back(j);
+
+    // reach of each statement: the last statement referencing a local it declares (itself if none)
+    std::vector<int> reachOf(n);
+    for (int j = 0; j < n; ++j)
+    {
+        reachOf[j] = j;
+        if (block[j]->kind != StmtKind::Local && block[j]->kind != StmtKind::LocalFunction)
+            continue;
+        for (const std::string& name : block[j]->names)
+        {
+            const std::vector<int>& decls = declsOf[name];
+            auto next = std::upper_bound(decls.begin(), decls.end(), j);
+            int limit = next == decls.end() ? n : *next;
+            auto it = refsTo.find(name);
+            if (it == refsTo.end())
+                continue;
+            auto last = std::upper_bound(it->second.begin(), it->second.end(), limit);
+            if (last != it->second.begin())
+                reachOf[j] = std::max(reachOf[j], *std::prev(last));
+        }
+    }
+    return reachOf;
 }
 
 static constexpr int kLocalBudget = 150; // leaves room for temporaries below Luau's limit of 200
@@ -320,50 +414,7 @@ static void scopeLocalsIn(std::vector<StmtP>& block, int outer, const ExprP& tai
     if (outer + own > kLocalBudget && own > kDoGroup)
     {
         const int n = int(block.size());
-        // statements referencing each name, in order (n for the tail expression)
-        std::map<std::string, std::vector<int>> refsTo;
-        for (int j = 0; j < n; ++j)
-        {
-            std::set<std::string> refs;
-            collectNames(std::vector<StmtP>{block[j]}, refs);
-            for (const std::string& name : refs)
-                refsTo[name].push_back(j);
-        }
-        if (tail)
-        {
-            std::set<std::string> refs;
-            collectNames(tail, refs);
-            for (const std::string& name : refs)
-                refsTo[name].push_back(n);
-        }
-        // declarations of each name in this block: a later one shadows the earlier, so the earlier's uses
-        // end at the redeclaring statement (whose value may still read it)
-        std::map<std::string, std::vector<int>> declsOf;
-        for (int j = 0; j < n; ++j)
-            if (block[j]->kind == StmtKind::Local || block[j]->kind == StmtKind::LocalFunction)
-                for (const std::string& name : block[j]->names)
-                    declsOf[name].push_back(j);
-
-        // reach of each statement: the last statement referencing a local it declares (itself if none)
-        std::vector<int> reachOf(n);
-        for (int j = 0; j < n; ++j)
-        {
-            reachOf[j] = j;
-            if (block[j]->kind != StmtKind::Local && block[j]->kind != StmtKind::LocalFunction)
-                continue;
-            for (const std::string& name : block[j]->names)
-            {
-                const std::vector<int>& decls = declsOf[name];
-                auto next = std::upper_bound(decls.begin(), decls.end(), j);
-                int limit = next == decls.end() ? n : *next;
-                auto it = refsTo.find(name);
-                if (it == refsTo.end())
-                    continue;
-                auto last = std::upper_bound(it->second.begin(), it->second.end(), limit);
-                if (last != it->second.begin())
-                    reachOf[j] = std::max(reachOf[j], *std::prev(last));
-            }
-        }
+        const std::vector<int> reachOf = reachOfDecls(block, tail);
 
         // Plan with declarations living longer than `span` statements kept in this block; the statements
         // between them are cut into the shortest runs whose locals die inside the run, and consecutive runs
@@ -478,6 +529,161 @@ static void scopeLocalsIn(std::vector<StmtP>& block, int outer, const ExprP& tai
 static void scopeLocals(const FunctionP& fn)
 {
     scopeLocalsInFunction(fn);
+}
+
+// ----- globals hidden by a local of the same name -----
+//
+// The source's `do ... end` blocks are not in the bytecode, so their locals end up in the enclosing block.
+// With debug info a local keeps its source name, and a global of that name referenced after the source's
+// block ended would be read through the local instead (`do local a = 1 end; print(a)`). Such a local is
+// closed again: the shortest run of statements from its declaration whose locals are not referenced
+// after the run is wrapped in `do ... end`.
+
+static void collectGlobals(const ExprP& e, std::set<std::string>& out);
+static void collectGlobals(const std::vector<StmtP>& stmts, std::set<std::string>& out);
+
+static void collectGlobals(const ExprP& e, std::set<std::string>& out)
+{
+    if (!e)
+        return;
+    if (e->kind == ExprKind::Global)
+        out.insert(e->str);
+    collectGlobals(e->a, out);
+    collectGlobals(e->b, out);
+    for (const ExprP& arg : e->args)
+        collectGlobals(arg, out);
+    for (const TableItem& item : e->items)
+    {
+        collectGlobals(item.key, out);
+        collectGlobals(item.value, out);
+    }
+    if (e->func)
+        collectGlobals(e->func->body, out);
+}
+
+static void collectGlobals(const std::vector<StmtP>& stmts, std::set<std::string>& out)
+{
+    for (const StmtP& s : stmts)
+    {
+        if (!s)
+            continue;
+        for (const ExprP& x : s->targets)
+            collectGlobals(x, out);
+        for (const ExprP& x : s->values)
+            collectGlobals(x, out);
+        collectGlobals(s->expr, out);
+        if (s->func)
+            collectGlobals(s->func->body, out);
+        for (const IfClause& c : s->clauses)
+        {
+            collectGlobals(c.cond, out);
+            collectGlobals(c.body, out);
+        }
+        collectGlobals(s->elseBody, out);
+        collectGlobals(s->body, out);
+    }
+}
+
+static void unshadowGlobalsIn(std::vector<StmtP>& block, const ExprP& tail);
+
+static void unshadowGlobalsInExpr(const ExprP& e)
+{
+    if (!e)
+        return;
+    if (e->kind == ExprKind::Function && e->func)
+        unshadowGlobalsIn(e->func->body, nullptr);
+    unshadowGlobalsInExpr(e->a);
+    unshadowGlobalsInExpr(e->b);
+    for (const ExprP& arg : e->args)
+        unshadowGlobalsInExpr(arg);
+    for (const TableItem& item : e->items)
+    {
+        unshadowGlobalsInExpr(item.key);
+        unshadowGlobalsInExpr(item.value);
+    }
+}
+
+// tail: an expression evaluated after the block that still sees its locals (`until` of a repeat)
+static void unshadowGlobalsIn(std::vector<StmtP>& block, const ExprP& tail)
+{
+    for (const StmtP& s : block)
+    {
+        for (const ExprP& x : s->targets)
+            unshadowGlobalsInExpr(x);
+        for (const ExprP& x : s->values)
+            unshadowGlobalsInExpr(x);
+        if (s->kind != StmtKind::Repeat)
+            unshadowGlobalsInExpr(s->expr);
+        if (s->func)
+            unshadowGlobalsIn(s->func->body, nullptr);
+        for (IfClause& c : s->clauses)
+        {
+            unshadowGlobalsInExpr(c.cond);
+            unshadowGlobalsIn(c.body, nullptr);
+        }
+        unshadowGlobalsIn(s->elseBody, nullptr);
+        unshadowGlobalsIn(s->body, s->kind == StmtKind::Repeat ? s->expr : nullptr);
+        if (s->kind == StmtKind::Repeat)
+            unshadowGlobalsInExpr(s->expr);
+    }
+
+    // each wrap removes statements from this block, so this terminates
+    for (;;)
+    {
+        const int n = int(block.size());
+        // globals referenced by each statement (n: the tail expression)
+        std::vector<std::set<std::string>> globals(n + 1);
+        bool any = false;
+        for (int j = 0; j < n; ++j)
+        {
+            collectGlobals(std::vector<StmtP>{block[j]}, globals[j]);
+            any |= !globals[j].empty();
+        }
+        if (tail)
+        {
+            collectGlobals(tail, globals[n]);
+            any |= !globals[n].empty();
+        }
+        if (!any)
+            return;
+
+        const std::vector<int> reachOf = reachOfDecls(block, tail);
+        bool wrapped = false;
+        // the latest declaration of each name so far
+        std::map<std::string, int> visible;
+        for (int j = 0; j <= n && !wrapped; ++j)
+        {
+            for (const std::string& name : globals[j])
+            {
+                auto it = visible.find(name);
+                if (it == visible.end())
+                    continue;
+                const int d = it->second;
+                int reach = d;
+                for (int k = d; k <= reach && k < n; ++k)
+                    reach = std::max(reach, reachOf[k]);
+                if (reach >= j)
+                    continue; // still referenced: cannot close before the global is read
+                StmtP doStmt = mkStmt(StmtKind::Do);
+                doStmt->body.assign(block.begin() + d, block.begin() + reach + 1);
+                block.erase(block.begin() + d, block.begin() + reach + 1);
+                block.insert(block.begin() + d, doStmt);
+                wrapped = true;
+                break;
+            }
+            if (!wrapped && j < n && (block[j]->kind == StmtKind::Local || block[j]->kind == StmtKind::LocalFunction))
+                for (const std::string& name : block[j]->names)
+                    visible[name] = j;
+        }
+        if (!wrapped)
+            return;
+    }
+}
+
+static void unshadowGlobals(const FunctionP& fn)
+{
+    if (fn)
+        unshadowGlobalsIn(fn->body, nullptr);
 }
 
 ExprP negate(const ExprP& e)
@@ -4178,7 +4384,7 @@ struct Lifter
         }
 
         // the false edge leaves the loop: if not cond then break end
-        if (ctx && F == ctx->breakTarget)
+        if (F == ctx->breakTarget)
         {
             emit(makeIf(negate(chain.cond), {mkStmt(StmtKind::Break)}));
             return S;
@@ -4575,6 +4781,7 @@ FunctionP liftModule(const Module& original, const LiftOptions& options)
     if (!renames.empty())
         renameAll(*main, renames);
 
+    unshadowGlobals(main);
     scopeLocals(main);
     return main;
 }
