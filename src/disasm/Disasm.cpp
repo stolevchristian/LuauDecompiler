@@ -322,12 +322,34 @@ std::vector<Insn> decodeProto(const Proto& proto)
         }
 
         insn.jumpTarget = Luau::getJumpTarget(insn.word, uint32_t(i));
-        if (insn.jumpTarget >= 0 && size_t(insn.jumpTarget) > code.size())
+        bool isJump = Luau::isJumpD(insn.op) || Luau::isFastCall(insn.op) || (Luau::isSkipC(insn.op) && insn.c != 0) || insn.op == LOP_JUMPX;
+        if (isJump && (insn.jumpTarget < 0 || size_t(insn.jumpTarget) >= code.size()))
             throw BytecodeError("jump target out of range at pc " + std::to_string(i));
+
+        // comparisons keep their second register in the AUX word; later stages index register tables with it
+        switch (insn.op)
+        {
+        case LOP_JUMPIFEQ:
+        case LOP_JUMPIFLE:
+        case LOP_JUMPIFLT:
+        case LOP_JUMPIFNOTEQ:
+        case LOP_JUMPIFNOTLE:
+        case LOP_JUMPIFNOTLT:
+            if (insn.aux > 255)
+                throw BytecodeError("comparison register out of range at pc " + std::to_string(i));
+            break;
+        default:
+            break;
+        }
 
         insns.push_back(insn);
         i += insn.length;
     }
+
+    // a jump must land on the first word of an instruction, never on an AUX word
+    for (const Insn& insn : insns)
+        if (insn.jumpTarget >= 0 && insnIndexAtPc(insns, uint32_t(insn.jumpTarget)) < 0)
+            throw BytecodeError("jump into the middle of an instruction at pc " + std::to_string(insn.pc));
 
     // pair CAPTURE instructions with the closure that precedes them
     for (size_t i = 0; i < insns.size(); ++i)

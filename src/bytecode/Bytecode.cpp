@@ -2,6 +2,7 @@
 
 #include "Luau/Bytecode.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -20,7 +21,7 @@ struct Reader
 
     void need(size_t n) const
     {
-        if (offset + n > size)
+        if (n > size || offset > size - n)
             throw BytecodeError("unexpected end of bytecode at offset " + std::to_string(offset));
     }
 
@@ -48,6 +49,8 @@ struct Reader
         do
         {
             b = byte();
+            if (shift >= 35)
+                throw BytecodeError("malformed varint at offset " + std::to_string(offset));
             result |= uint32_t(b & 127) << shift;
             shift += 7;
         } while (b & 128);
@@ -62,10 +65,23 @@ struct Reader
         do
         {
             b = byte();
+            if (shift >= 70)
+                throw BytecodeError("malformed varint at offset " + std::to_string(offset));
             result |= uint64_t(b & 127) << shift;
             shift += 7;
         } while (b & 128);
         return result;
+    }
+
+    size_t remaining() const
+    {
+        return size - offset;
+    }
+
+    // Clamp a count read from the input before reserving: every element takes at least minBytes.
+    size_t reserveCount(uint32_t count, size_t minBytes) const
+    {
+        return std::min<size_t>(count, remaining() / minBytes);
     }
 
     std::string bytes(size_t n)
@@ -113,6 +129,17 @@ void parseTypeInfo(Proto& p, uint8_t typesVersion)
     }
 }
 
+// A constant that refers to another constant of the same proto (table template keys and values) may
+// only refer to one that was read before it, as the VM loader does. Keys must be strings.
+uint32_t checkedConstantRef(uint32_t ref, uint32_t current, const Proto& p, const char* what)
+{
+    if (ref >= current)
+        throw BytecodeError(std::string(what) + " constant index " + std::to_string(ref) + " out of range in constant " + std::to_string(current));
+    if (std::string(what) == "table key" && p.constants[ref].kind != Constant::String)
+        throw BytecodeError("table key constant " + std::to_string(ref) + " is not a string");
+    return ref;
+}
+
 Proto parseProto(Reader& r, const Module& m, uint32_t index)
 {
     Proto p;
@@ -138,12 +165,12 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
     }
 
     uint32_t sizecode = r.varint();
-    p.code.reserve(sizecode);
+    p.code.reserve(r.reserveCount(sizecode, 4));
     for (uint32_t i = 0; i < sizecode; ++i)
         p.code.push_back(r.raw<uint32_t>());
 
     uint32_t sizek = r.varint();
-    p.constants.reserve(sizek);
+    p.constants.reserve(r.reserveCount(sizek, 1));
     for (uint32_t i = 0; i < sizek; ++i)
     {
         Constant c;
@@ -187,7 +214,7 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
             c.kind = Constant::Table;
             uint32_t keys = r.varint();
             for (uint32_t j = 0; j < keys; ++j)
-                c.tableKeys.push_back(r.varint());
+                c.tableKeys.push_back(checkedConstantRef(r.varint(), i, p, "table key"));
             break;
         }
         case LBC_CONSTANT_TABLE_WITH_CONSTANTS:
@@ -197,14 +224,19 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
             uint32_t keys = r.varint();
             for (uint32_t j = 0; j < keys; ++j)
             {
-                c.tableKeys.push_back(r.varint());
-                c.tableValues.push_back(r.raw<int32_t>());
+                c.tableKeys.push_back(checkedConstantRef(r.varint(), i, p, "table key"));
+                int32_t value = r.raw<int32_t>();
+                if (value >= 0)
+                    checkedConstantRef(uint32_t(value), i, p, "table value");
+                c.tableValues.push_back(value);
             }
             break;
         }
         case LBC_CONSTANT_CLOSURE:
             c.kind = Constant::Closure;
             c.closureProto = r.varint();
+            if (c.closureProto >= index)
+                throw BytecodeError("closure constant refers to proto " + std::to_string(c.closureProto) + " which is not loaded before proto " + std::to_string(index));
             break;
         case LBC_CONSTANT_CLASS_SHAPE:
         {
@@ -234,7 +266,13 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
 
     uint32_t sizep = r.varint();
     for (uint32_t i = 0; i < sizep; ++i)
-        p.children.push_back(r.varint());
+    {
+        uint32_t child = r.varint();
+        // children are written (and loaded) before their parent; anything else could form a cycle
+        if (child >= index)
+            throw BytecodeError("child proto index " + std::to_string(child) + " of proto " + std::to_string(index) + " is not loaded before it");
+        p.children.push_back(child);
+    }
 
     p.linedefined = r.varint();
     uint32_t nameIndex = r.varint();
@@ -245,6 +283,8 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
     {
         p.hasLineInfo = true;
         uint8_t linegaplog2 = r.byte();
+        if (linegaplog2 > 31)
+            throw BytecodeError("invalid line gap " + std::to_string(linegaplog2));
 
         uint32_t intervals = sizecode == 0 ? 1 : ((sizecode - 1) >> linegaplog2) + 1;
 
@@ -257,11 +297,11 @@ Proto parseProto(Reader& r, const Module& m, uint32_t index)
         }
 
         std::vector<int> abslineinfo(intervals);
-        int lastline = 0;
+        uint32_t lastline = 0; // unsigned: wraps like the VM instead of overflowing
         for (uint32_t i = 0; i < intervals; ++i)
         {
-            lastline += r.raw<int32_t>();
-            abslineinfo[i] = lastline;
+            lastline += uint32_t(r.raw<int32_t>());
+            abslineinfo[i] = int(lastline);
         }
 
         p.lines.resize(sizecode);
@@ -343,7 +383,7 @@ Module parseBytecode(const uint8_t* data, size_t size)
     }
 
     uint32_t stringCount = r.varint();
-    m.strings.reserve(stringCount);
+    m.strings.reserve(r.reserveCount(stringCount, 1));
     for (uint32_t i = 0; i < stringCount; ++i)
     {
         uint32_t length = r.varint();
@@ -362,7 +402,7 @@ Module parseBytecode(const uint8_t* data, size_t size)
     }
 
     uint32_t protoCount = r.varint();
-    m.protos.reserve(protoCount);
+    m.protos.reserve(r.reserveCount(protoCount, 1));
     for (uint32_t i = 0; i < protoCount; ++i)
     {
         size_t protoSize = 0;
@@ -370,14 +410,18 @@ Module parseBytecode(const uint8_t* data, size_t size)
             protoSize = r.varint();
         size_t protoStart = r.offset;
 
-        m.protos.push_back(parseProto(r, m, i));
-
         if (m.version >= 12)
         {
-            if (r.offset > protoStart + protoSize)
-                throw BytecodeError("proto " + std::to_string(i) + " overruns its declared size");
+            // the proto is read from a window of its declared size, so a corrupt proto cannot read past it
+            r.need(protoSize);
+            Reader sub{r.data, protoStart + protoSize, protoStart};
+            m.protos.push_back(parseProto(sub, m, i));
             // skip unknown trailing data, matching the loader
             r.offset = protoStart + protoSize;
+        }
+        else
+        {
+            m.protos.push_back(parseProto(r, m, i));
         }
     }
 

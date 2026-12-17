@@ -21,8 +21,12 @@ if(LUAUDEC_WITH_LUAU_TOOLS AND EXISTS ${LUAU_ROOT}/CMakeLists.txt)
     add_subdirectory(${LUAU_ROOT} EXCLUDE_FROM_ALL)
 endif()
 
-add_executable(luaudec
-    src/main.cpp
+option(LUAUDEC_WERROR "Treat compiler warnings as errors" OFF)
+option(LUAUDEC_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
+option(LUAUDEC_FUZZ "Build the luaudec-fuzz mutation fuzzer" ON)
+
+# The decompiler itself, shared by the command line tool and the fuzzer.
+add_library(luaudec_core STATIC
     src/bytecode/Bytecode.cpp
     src/disasm/Disasm.cpp
     src/cfg/CFG.cpp
@@ -30,14 +34,32 @@ add_executable(luaudec
     src/emit/Emit.cpp
 )
 
-target_include_directories(luaudec PRIVATE
+target_include_directories(luaudec_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${LUAU_ROOT}/Common/include
 )
 
 if(MSVC)
-    target_compile_options(luaudec PRIVATE /W4 /wd4100 /wd4458 /utf-8)
-    target_compile_definitions(luaudec PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(luaudec_core PUBLIC /W4 /wd4100 /wd4458 /utf-8)
+    target_compile_definitions(luaudec_core PUBLIC _CRT_SECURE_NO_WARNINGS)
+    if(LUAUDEC_WERROR)
+        target_compile_options(luaudec_core PUBLIC /WX)
+    endif()
 else()
-    target_compile_options(luaudec PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(luaudec_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
+    if(LUAUDEC_WERROR)
+        target_compile_options(luaudec_core PUBLIC -Werror)
+    endif()
+    if(LUAUDEC_SANITIZE)
+        target_compile_options(luaudec_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(luaudec_core PUBLIC -fsanitize=address,undefined)
+    endif()
+endif()
+
+add_executable(luaudec src/main.cpp)
+target_link_libraries(luaudec PRIVATE luaudec_core)
+
+if(LUAUDEC_FUZZ)
+    add_executable(luaudec-fuzz fuzz/mutate.cpp)
+    target_link_libraries(luaudec-fuzz PRIVATE luaudec_core)
 endif()

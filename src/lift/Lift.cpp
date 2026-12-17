@@ -333,8 +333,21 @@ struct Analysis
     {
         insns = decodeProto(p);
         cfg = buildCFG(insns, false);
-        numRegs = std::max<int>(p.maxstacksize, 1) + 8;
+        numRegs = std::max<int>(std::max<int>(p.maxstacksize, p.numparams), 1) + 8;
         computeAccess();
+        // malformed bytecode can name registers past maxstacksize: size every register table to cover
+        // all register operands (A/B/C fields are at most 255) and every register an instruction accesses
+        for (size_t i = 0; i < insns.size(); ++i)
+        {
+            const Insn& in = insns[i];
+            numRegs = std::max(numRegs, std::max({int(in.a), int(in.b), int(in.c)}) + 1);
+            for (const Capture& cap : in.captures)
+                numRegs = std::max(numRegs, int(cap.index) + 1);
+            for (int r : uses[i])
+                numRegs = std::max(numRegs, r + 1);
+            for (int r : defs[i])
+                numRegs = std::max(numRegs, r + 1);
+        }
         computeLiveness();
         computeBuiltins();
     }
@@ -2383,6 +2396,8 @@ struct Lifter
         }
         case LOP_CONCAT:
         {
+            if (b > c)
+                throw LiftError("CONCAT with an empty register range");
             consuming.clear();
             for (int r = b; r <= c; ++r)
                 consuming.push_back(r);
@@ -3948,7 +3963,15 @@ FunctionP Lifter::liftProto(const Module& m, const Proto& p, const LiftOptions& 
         for (int i = 0; i < p.numparams; ++i)
             fn->params.push_back("p" + std::to_string(i + 1));
         fn->body.push_back(mkComment(std::string("luaudec: failed to lift function ") + std::to_string(p.index) + ": " + e.what()));
-        std::string dump = disassembleProto(m, p);
+        std::string dump;
+        try
+        {
+            dump = disassembleProto(m, p);
+        }
+        catch (const std::exception& err)
+        {
+            dump = std::string("cannot disassemble: ") + err.what();
+        }
         size_t pos = 0;
         while (pos < dump.size())
         {
@@ -3964,14 +3987,111 @@ FunctionP Lifter::liftProto(const Module& m, const Proto& p, const LiftOptions& 
 
 } // namespace
 
-FunctionP liftModule(const Module& m, const LiftOptions& options)
+namespace
 {
+
+// Debug names come straight from the bytecode and are printed as identifiers, so anything an obfuscator
+// (or a compiler optimization) can put there has to be made safe first:
+// - a local whose name is not a valid identifier, or whose range or register is impossible, is dropped
+//   (the local gets a generated name instead)
+// - a local alive at the same time as another local of the same name in a different register would
+//   shadow it in the output: it is renamed
+// - a local whose range contains a read of a global of the same name would capture that read: renamed
+// - upvalue names that are not identifiers are replaced
+void sanitizeDebugInfo(Module& m)
+{
+    for (Proto& p : m.protos)
+    {
+        if (!isIdentifier(p.debugname))
+            p.debugname.clear();
+        for (size_t i = 0; i < p.upvalueNames.size(); ++i)
+            if (!isIdentifier(p.upvalueNames[i]))
+                p.upvalueNames[i] = "u" + std::to_string(i + 1);
+
+        std::vector<DebugLocal> locals;
+        for (const DebugLocal& l : p.locals)
+            if (isIdentifier(l.name) && l.startpc <= l.endpc && l.endpc <= p.code.size() + 1 && l.reg < 255)
+                locals.push_back(l);
+
+        std::vector<std::pair<std::string, uint32_t>> globalReads; // globals this function reads, with the pc
+        try
+        {
+            for (const Insn& in : decodeProto(p))
+            {
+                if ((in.op == LOP_GETGLOBAL || in.op == LOP_SETGLOBAL) && in.aux < p.constants.size() &&
+                    p.constants[in.aux].kind == Constant::String)
+                    globalReads.emplace_back(m.str(p.constants[in.aux].stringIndex), in.pc);
+                else if (in.op == LOP_GETIMPORT && size_t(in.d) < p.constants.size() && p.constants[in.d].kind == Constant::Import)
+                {
+                    std::vector<std::string> path = decodeImportPath(m, p, p.constants[in.d].importId);
+                    if (!path.empty())
+                        globalReads.emplace_back(path[0], in.pc);
+                }
+            }
+        }
+        catch (const std::exception&)
+        {
+            // undecodable functions are reported when they are lifted
+        }
+
+        std::set<std::string> taken;
+        for (const DebugLocal& l : locals)
+            taken.insert(l.name);
+        auto rename = [&](DebugLocal& l) {
+            std::string base = l.name;
+            for (int n = 2;; ++n)
+            {
+                std::string candidate = base + "_" + std::to_string(n);
+                if (!taken.count(candidate))
+                {
+                    taken.insert(candidate);
+                    l.name = candidate;
+                    return;
+                }
+            }
+        };
+
+        for (size_t i = 0; i < locals.size(); ++i)
+        {
+            DebugLocal& l = locals[i];
+            bool clash = false;
+            for (size_t j = 0; j < i && !clash; ++j)
+            {
+                const DebugLocal& o = locals[j];
+                clash = o.name == l.name && o.reg != l.reg && o.startpc < l.endpc && l.startpc < o.endpc;
+            }
+            for (const auto& [name, pc] : globalReads)
+                if (name == l.name && l.startpc <= pc && pc < l.endpc)
+                    clash = true;
+            if (clash)
+                rename(l);
+        }
+        p.locals = std::move(locals);
+    }
+}
+
+} // namespace
+
+FunctionP liftModule(const Module& original, const LiftOptions& options)
+{
+    Module m = original;
+    sanitizeDebugInfo(m);
+
     NameContext names;
 
     // never give a local the name of a global the module uses; it would shadow the global
     for (const Proto& p : m.protos)
     {
-        for (const Insn& in : decodeProto(p))
+        std::vector<Insn> insns;
+        try
+        {
+            insns = decodeProto(p);
+        }
+        catch (const std::exception&)
+        {
+            continue; // reported when the function itself is lifted
+        }
+        for (const Insn& in : insns)
         {
             if (in.op == LOP_GETGLOBAL || in.op == LOP_SETGLOBAL)
             {
@@ -3982,7 +4102,14 @@ FunctionP liftModule(const Module& m, const LiftOptions& options)
             {
                 if (size_t(in.d) < p.constants.size() && p.constants[in.d].kind == Constant::Import)
                 {
-                    std::vector<std::string> path = decodeImportPath(m, p, p.constants[in.d].importId);
+                    std::vector<std::string> path;
+                    try
+                    {
+                        path = decodeImportPath(m, p, p.constants[in.d].importId);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
                     if (!path.empty())
                         names.reserved.insert(path[0]);
                 }
