@@ -172,6 +172,53 @@ bool exprReadsReg(const ExprP& e, int reg)
     return false;
 }
 
+bool stmtsReadName(const std::vector<StmtP>& stmts, const std::string& name);
+
+// Does e (including the bodies of functions in it) refer to a variable called name?
+bool exprReadsName(const ExprP& e, const std::string& name)
+{
+    if (!e)
+        return false;
+    if ((e->kind == ExprKind::Local || e->kind == ExprKind::Upvalue) && e->str == name)
+        return true;
+    if (exprReadsName(e->a, name) || exprReadsName(e->b, name))
+        return true;
+    for (const ExprP& arg : e->args)
+        if (exprReadsName(arg, name))
+            return true;
+    for (const TableItem& item : e->items)
+        if (exprReadsName(item.key, name) || exprReadsName(item.value, name))
+            return true;
+    if (e->func && stmtsReadName(e->func->body, name))
+        return true;
+    return false;
+}
+
+bool stmtsReadName(const std::vector<StmtP>& stmts, const std::string& name)
+{
+    for (const StmtP& s : stmts)
+    {
+        if (!s)
+            continue;
+        for (const ExprP& x : s->targets)
+            if (exprReadsName(x, name))
+                return true;
+        for (const ExprP& x : s->values)
+            if (exprReadsName(x, name))
+                return true;
+        if (exprReadsName(s->expr, name))
+            return true;
+        if (s->func && stmtsReadName(s->func->body, name))
+            return true;
+        for (const IfClause& c : s->clauses)
+            if (exprReadsName(c.cond, name) || stmtsReadName(c.body, name))
+                return true;
+        if (stmtsReadName(s->elseBody, name) || stmtsReadName(s->body, name))
+            return true;
+    }
+    return false;
+}
+
 ExprP negate(const ExprP& e)
 {
     if (e->kind == ExprKind::UnOp && e->str == "not")
@@ -1214,11 +1261,23 @@ struct Lifter
 
     void pushStmt(const StmtP& s)
     {
-        // `local x` immediately followed by `x = value` is one declaration
+        // a new declaration shadows any earlier variable of the same name: values that still wait to be
+        // printed and read the earlier variable have to be printed before it
+        if (s->kind == StmtKind::Local || s->kind == StmtKind::LocalFunction)
+        {
+            for (const std::string& name : s->names)
+                for (int r : pendingOrder())
+                    if (pending[r] && exprReadsName(pending[r]->expr, name))
+                        materialize(r);
+        }
+
+        // `local x` immediately followed by `x = value` is one declaration (unless the value reads the
+        // variable, which would then refer to an outer x)
         if (s->kind == StmtKind::Assign && s->targets.size() == 1 && s->values.size() == 1 && s->targets[0]->kind == ExprKind::Local && !out->empty())
         {
             const StmtP& prev = out->back();
-            if (prev->kind == StmtKind::Local && prev->values.empty() && prev->names.size() == 1 && prev->names[0] == s->targets[0]->str)
+            if (prev->kind == StmtKind::Local && prev->values.empty() && prev->names.size() == 1 && prev->names[0] == s->targets[0]->str &&
+                !exprReadsName(s->values[0], prev->names[0]))
             {
                 prev->values.push_back(s->values[0]);
                 return;
@@ -2244,10 +2303,12 @@ struct Lifter
             binop("^");
             break;
         case LOP_AND:
-            binop("and");
-            break;
         case LOP_OR:
-            binop("or");
+            // both operands are already evaluated: a right operand with side effects must not end up
+            // behind the short circuit
+            if (c < int(pending.size()) && pending[c] && !isPure(pending[c]->expr))
+                materialize(c);
+            binop(in.op == LOP_AND ? "and" : "or");
             break;
         case LOP_ADDK:
             binopK("+");
@@ -3035,7 +3096,47 @@ struct Lifter
 
     // Try to lift [begin, end) as an expression that only defines register reg.
     // On success returns the expression and leaves the state as it was before.
-    std::optional<ExprP> liftValueRegion(int begin, int end, int reg, LoopCtx* ctx)
+    // A value region only runs on one side of a condition. A value with side effects (a call, an index
+    // that may invoke a metamethod) that was computed before the region must not be folded into it, or
+    // it would only be evaluated conditionally: such values become locals first, then the region is
+    // lifted again.
+    // held: a value of reg that the caller took out of the pending state and evaluates before the region
+    // (the left operand of and/or); it is materialized too when it was computed before an absorbed value.
+    std::optional<ExprP> liftValueRegion(int begin, int end, int reg, LoopCtx* ctx, Pending* held = nullptr)
+    {
+        std::vector<int> absorbed;
+        std::optional<ExprP> result = tryLiftValueRegion(begin, end, reg, ctx, absorbed);
+        if (absorbed.empty())
+            return result;
+        int latest = -1;
+        for (int r : absorbed)
+            if (pending[r])
+                latest = std::max(latest, pending[r]->defIdx);
+        if (held && !pending[reg] && held->declName.empty() && !isPure(held->expr) && held->defIdx < latest)
+        {
+            pending[reg] = *held;
+            absorbed.push_back(reg);
+        }
+        std::sort(absorbed.begin(), absorbed.end(), [&](int x, int y) {
+            return (pending[x] ? pending[x]->defIdx : -1) < (pending[y] ? pending[y]->defIdx : -1);
+        });
+        for (int r : absorbed)
+        {
+            if (!pending[r])
+                continue;
+            ExprP read = materialize(r);
+            if (held && r == reg)
+            {
+                held->expr = read;
+                pending[reg].reset();
+            }
+        }
+        absorbed.clear();
+        result = tryLiftValueRegion(begin, end, reg, ctx, absorbed);
+        return absorbed.empty() ? result : std::nullopt;
+    }
+
+    std::optional<ExprP> tryLiftValueRegion(int begin, int end, int reg, LoopCtx* ctx, std::vector<int>& absorbed)
     {
         if (begin > end)
             return std::nullopt;
@@ -3060,6 +3161,23 @@ struct Lifter
         exprRegionReg = savedRegion;
 
         std::optional<ExprP> result;
+        if (ok && stmts.empty() && pending[reg] && pending[reg]->defIdx >= begin && pending[reg]->method.empty())
+        {
+            for (int r = 0; r < int(snap.pending.size()); ++r)
+            {
+                const std::optional<Pending>& before = snap.pending[r];
+                if (r == reg && before && before->defIdx >= begin)
+                    continue;
+                bool consumed = before && (!pending[r] || pending[r]->defIdx != before->defIdx);
+                if (consumed && before->declName.empty() && !isPure(before->expr))
+                    absorbed.push_back(r);
+            }
+        }
+        if (!absorbed.empty())
+        {
+            restore(snap);
+            return std::nullopt;
+        }
         if (ok && stmts.empty() && pending[reg] && pending[reg]->defIdx >= begin && pending[reg]->method.empty())
         {
             bool others = false;
@@ -3174,6 +3292,11 @@ struct Lifter
                         liftSimple(j);
                     if (scratch.size() - before == size_t(oldFlushes - flushesBefore))
                         jumpCondition(k);
+                    // a value with side effects that the block computes but its jump does not consume
+                    // belongs to the code after the condition, which only runs on one path
+                    for (int r = 0; r < int(pending.size()); ++r)
+                        if (pending[r] && pending[r]->defIdx >= cursor && !isPure(pending[r]->expr))
+                            ok = false;
                 }
                 catch (const LiftError&)
                 {
@@ -3222,6 +3345,35 @@ struct Lifter
         }
 
         return result;
+    }
+
+    void materializeImpureReadsIn(const ChainCands& cands, size_t firstBlock)
+    {
+        if (cands.blocks.empty())
+            return;
+        int chainStartIdx = cands.blocks[0].start;
+        std::vector<int> regs;
+        size_t count = 0;
+        for (const ChainPrefix& prefix : cands.prefixes)
+            count = std::max(count, size_t(prefix.count));
+        std::set<int> redefined; // registers the chain writes before the read: those reads see new values
+        for (size_t j = 0; j < count; ++j)
+            for (int k = cands.blocks[j].start; k <= cands.blocks[j].jump; ++k)
+            {
+                if (j >= firstBlock)
+                    for (int r : an.uses[k])
+                        if (!redefined.count(r) && r < int(pending.size()) && pending[r] && pending[r]->defIdx < chainStartIdx &&
+                            !isPure(pending[r]->expr))
+                            regs.push_back(r);
+                for (int r : an.defs[k])
+                    redefined.insert(r);
+            }
+        std::sort(regs.begin(), regs.end(), [&](int x, int y) {
+            return (pending[x] ? pending[x]->defIdx : -1) < (pending[y] ? pending[y]->defIdx : -1);
+        });
+        for (int r : regs)
+            if (pending[r])
+                materialize(r);
     }
 
     // Does every jump of the chain that exits to F leave the operand value in reg? That is how the
@@ -3397,7 +3549,7 @@ struct Lifter
                     // take e1 out first: the region overwrites the register and would otherwise flush it
                     Pending lhsPending = *pending[reg];
                     pending[reg].reset();
-                    std::optional<ExprP> rhs = liftValueRegion(idx + 1, target, reg, ctx);
+                    std::optional<ExprP> rhs = liftValueRegion(idx + 1, target, reg, ctx, &lhsPending);
                     if (rhs)
                     {
                         ExprP combined = mkBinOp(first.op == LOP_JUMPIFNOT ? "and" : "or", lhsPending.expr, *rhs);
@@ -3420,6 +3572,10 @@ struct Lifter
             unsupported(idx, "unstructured conditional jump");
             return idx + 1;
         }
+
+        // blocks after the first are only evaluated on some paths: values with side effects that were
+        // computed before the chain and read there become locals first
+        materializeImpureReadsIn(cands, 1);
 
         // value patterns are checked on the shortest chains first so a dead `a and b or c`
         // is not swallowed by the condition of the statement that follows it
