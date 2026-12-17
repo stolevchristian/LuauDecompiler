@@ -1366,10 +1366,21 @@ struct Lifter
     }
 
     // Name for a register whose pending value is being turned into a variable.
+    // The name to declare a debug local under. Inlined functions reuse their locals' names while an earlier
+    // copy (another register) is still read: declaring the name again would shadow that variable, so the
+    // new one gets a fresh name instead.
+    std::string debugName(const DebugLocal* dl, int reg, int idx)
+    {
+        for (int r = 0; r < int(vars.size()); ++r)
+            if (r != reg && vars[r].name == dl->name && an.liveAt(idx, r))
+                return newName(dl->name);
+        return dl->name;
+    }
+
     std::string pickName(int reg, const Pending& P)
     {
         if (const DebugLocal* dl = debugLocalForDef(reg, P.defIdx))
-            return dl->name;
+            return debugName(dl, reg, P.defIdx);
         std::string hint;
         if (P.expr->kind == ExprKind::Function && size_t(P.expr->integer) < m.protos.size())
             hint = m.protos[P.expr->integer].debugname;
@@ -1831,7 +1842,7 @@ struct Lifter
 
         // no value yet: a debug local that becomes live at the join names the variable
         const DebugLocal* dl = hintIdx >= 0 && hintIdx < int(an.insns.size()) ? debugLocalAt(reg, int(an.insns[hintIdx].pc)) : nullptr;
-        std::string name = dl ? dl->name : newName();
+        std::string name = dl ? debugName(dl, reg, hintIdx) : newName();
         setVar(reg, name, sticky);
         if (dl && name == dl->name)
             vars[reg].debugEndPc = dl->endpc;
@@ -2034,9 +2045,9 @@ struct Lifter
             }
             else
             {
-                P.declName = dl->name;
+                P.declName = debugName(dl, reg, defIdx);
                 P.isDecl = true;
-                setVar(reg, dl->name, true);
+                setVar(reg, P.declName, true);
             }
             vars[reg].debugEndPc = dl->endpc;
         }
@@ -2088,7 +2099,7 @@ struct Lifter
             const DebugLocal* dl = debugLocalForDef(reg, defIdx);
             bool assign = dl ? hasReusableVar(reg) && (vars[reg].name == dl->name || vars[reg].scope != currentScope())
                              : writeAssignsVar(reg);
-            std::string name = assign ? vars[reg].name : dl ? dl->name : newName();
+            std::string name = assign ? vars[reg].name : dl ? debugName(dl, reg, defIdx) : newName();
             if (!assign)
                 allSame = false;
             names.push_back(name);
@@ -2589,7 +2600,7 @@ struct Lifter
                 // local function f() ... f() ... end
                 dropPending(a);
                 const DebugLocal* dl = debugLocalForDef(a, idx);
-                std::string name = dl ? dl->name : newName();
+                std::string name = dl ? debugName(dl, a, idx) : newName();
                 setVar(a, name, true);
                 FunctionP body = liftChild(protoIndex, in);
                 StmtP s = mkStmt(StmtKind::LocalFunction);
@@ -3413,7 +3424,7 @@ struct Lifter
         pushScope();
         const DebugLocal* dl = debugLocalAt(varReg, int(an.insns[bodyBegin < loopIdx ? bodyBegin : loopIdx].pc));
         bool varUnused = bodyBegin < loopIdx && an.countUsesFrom(bodyBegin, varReg, false).count == 0;
-        std::string varName = dl ? dl->name : (varUnused ? "_" : newName(forDepth < 3 ? kIndexNames[forDepth] : ""));
+        std::string varName = dl ? debugName(dl, varReg, bodyBegin < loopIdx ? bodyBegin : loopIdx) : (varUnused ? "_" : newName(forDepth < 3 ? kIndexNames[forDepth] : ""));
         setVar(varReg, varName, true);
         s->names.push_back(varName);
         for (int r = base; r < base + 3; ++r)
@@ -3507,7 +3518,7 @@ struct Lifter
             const DebugLocal* dl = debugLocalAt(reg, bodyPc);
             std::string hint = nvars == 1 ? "v" : (v < 2 ? hints2[v] : "");
             bool unused = idx + 1 < loopIdx && an.countUsesFrom(idx + 1, reg, false).count == 0;
-            std::string name = dl ? dl->name : (unused ? "_" : newName(hint));
+            std::string name = dl ? debugName(dl, reg, idx + 1) : (unused ? "_" : newName(hint));
             setVar(reg, name, true);
             s->names.push_back(name);
         }
