@@ -3710,8 +3710,13 @@ struct Lifter
         {
             if (exclude.count(r))
                 continue;
-            if (an.liveAt(joinIdx, r))
-                declareBefore(r, false, joinIdx);
+            if (!an.liveAt(joinIdx, r))
+                continue;
+            // a debug local whose range ended before the construct no longer owns the register (inlined
+            // copies of a function reuse it for their result); the value at the join is a new variable
+            if (hasVar(r) && !pending[r] && begin < int(an.insns.size()) && vars[r].debugEndPc <= an.insns[begin].pc)
+                clearVar(r);
+            declareBefore(r, false, joinIdx);
         }
     }
 
