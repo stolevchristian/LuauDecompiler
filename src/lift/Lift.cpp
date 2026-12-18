@@ -3403,8 +3403,12 @@ struct Lifter
             return i;
         }
 
-        // inside a branch: the rest of the branch is skipped, the enclosing range continues the job
+        // inside a branch: the rest of the branch is skipped, the enclosing range continues the job (the
+        // escape is not pending while the skipped code is lifted, or that code would resolve it again,
+        // recursing on the same range forever)
+        pendingEscape.reset();
         liftSkippedRegion(i, end, ctx, esc.flag);
+        pendingEscape = esc;
         return end;
     }
 
