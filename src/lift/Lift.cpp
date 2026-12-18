@@ -1562,16 +1562,16 @@ struct Lifter
                 }
         }
 
-        // A loop whose exit jump was threaded to a later bare RETURN leaves its own exit (a bare RETURN after
+        // A loop whose exit jump was threaded to an identical later RETURN leaves its own exit (the RETURN after
         // the back jump) unreached, but isLoopExit maps that jump onto it: the `return` there is what the
         // loop's `until`/`break` continues into, so it must be printed.
         const int n = int(an.insns.size());
         for (int k = 0; k + 1 < n; ++k)
         {
-            if (an.insns[k].op != LOP_JUMPBACK || !reachable[an.cfg.blockOfInsn[k]] || !isBareReturn(k + 1))
+            if (an.insns[k].op != LOP_JUMPBACK || !reachable[an.cfg.blockOfInsn[k]] || an.insns[k + 1].op != LOP_RETURN)
                 continue;
             for (int j = 0; j < k; ++j)
-                if (an.insns[j].jumpTarget >= 0 && an.targetIdx(j) > k + 1 && isBareReturn(an.targetIdx(j)) &&
+                if (an.insns[j].jumpTarget >= 0 && an.targetIdx(j) > k + 1 && sameDestination(k + 1, an.targetIdx(j)) &&
                     reachable[an.cfg.blockOfInsn[j]])
                 {
                     reachable[an.cfg.blockOfInsn[k + 1]] = true;
@@ -3310,7 +3310,30 @@ struct Lifter
             return false;
         if (target == ctx->breakTarget)
             return true;
-        return target > ctx->breakTarget && isBareReturn(target) && isBareReturn(ctx->breakTarget);
+        return target > ctx->breakTarget && sameDestination(ctx->breakTarget, target);
+    }
+
+    // Does control at pos end up where a jump to target goes? Follows unconditional jumps (the compiler
+    // threads a jump through the one after a loop) and treats identical RETURNs as the same place (it copies
+    // a RETURN to where a jump to it was).
+    bool sameDestination(int pos, int target) const
+    {
+        for (int depth = 0; depth < 16 && pos >= 0 && pos < int(an.insns.size()); ++depth)
+        {
+            if (pos == target)
+                return true;
+            const Insn& in = an.insns[pos];
+            if ((in.op != LOP_JUMP && in.op != LOP_JUMPX) || in.jumpTarget < 0)
+                break;
+            pos = an.targetIdx(pos);
+        }
+        if (pos == target)
+            return true;
+        if (pos < 0 || pos >= int(an.insns.size()) || target < 0 || target >= int(an.insns.size()))
+            return false;
+        const Insn& a = an.insns[pos];
+        const Insn& b = an.insns[target];
+        return a.op == LOP_RETURN && b.op == LOP_RETURN && a.a == b.a && a.b == b.b;
     }
 
     // Is [begin, end) empty or unreachable from the function entry (the dead `JUMP` the compiler leaves after
