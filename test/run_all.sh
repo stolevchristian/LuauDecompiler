@@ -10,7 +10,7 @@
 # Usage: test/run_all.sh [-v] [-k] [file.luau ...]
 #   -v  print the diff / error for each failure
 #   -k  keep going quietly (default prints only failures and a summary)
-# Environment overrides: LUAU_COMPILE, LUAU, LUAUDEC, OPTS ("0 1 2"), DEBUGS ("0 1 2")
+# Environment overrides: LUAU_COMPILE, LUAU, LUAUDEC, OPTS ("0 1 2"), DEBUGS ("0 1 2"), JOBS (parallel files)
 
 set -u
 cd "$(dirname "$0")/.."
@@ -51,6 +51,38 @@ OPTS=${OPTS:-"0 1 2"}
 DEBUGS=${DEBUGS:-"0 1 2"}
 WORK=build/roundtrip
 mkdir -p "$WORK"
+JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+
+# Several files: run one worker per file in parallel, then print their results in order.
+if [ -z "${RUN_ALL_WORKER:-}" ] && [ ${#FILES[@]} -gt 1 ] && [ "$JOBS" -gt 1 ]; then
+    RES="$WORK/results.$$"
+    mkdir -p "$RES"
+    flags=()
+    [ $VERBOSE -eq 1 ] && flags+=(-v)
+    i=0
+    for src in "${FILES[@]}"; do
+        [ -f "$src" ] || continue
+        while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+        RUN_ALL_WORKER=1 LUAU_COMPILE="$LUAU_COMPILE" LUAU="$LUAU" LUAUDEC="$LUAUDEC" \
+            bash "$0" "${flags[@]}" "$src" > "$RES/$(printf %05d $i).txt" 2>&1 &
+        i=$((i + 1))
+    done
+    wait
+    pass=0
+    fail=0
+    for f in "$RES"/*.txt; do
+        sed '/^passed: /d; /^$/d' "$f"
+        p=$(sed -n 's/^passed: \([0-9]*\).*/\1/p' "$f")
+        q=$(sed -n 's/.*failed: \([0-9]*\)/\1/p' "$f")
+        pass=$((pass + ${p:-0}))
+        fail=$((fail + ${q:-1}))
+    done
+    rm -rf "$RES"
+    echo
+    echo "passed: $pass  failed: $fail"
+    [ $fail -eq 0 ]
+    exit
+fi
 
 pass=0
 fail=0
@@ -84,23 +116,23 @@ for src in "${FILES[@]}"; do
             label="$name -O$O -g$G"
             bin="$WORK/$name.O$O.g$G.luauc"
             dec="$WORK/$name.O$O.g$G.dec.luau"
-            if ! "$LUAU_COMPILE" --binary -O$O -g$G "$src" > "$bin" 2> "$WORK/err.txt"; then
-                report "$label" "original does not compile" "$(cat "$WORK/err.txt")"
+            if ! "$LUAU_COMPILE" --binary -O$O -g$G "$src" > "$bin" 2> "$WORK/$name.O$O.g$G.err"; then
+                report "$label" "original does not compile" "$(cat "$WORK/$name.O$O.g$G.err")"
                 continue
             fi
-            timeout 20 "$LUAUDEC" --no-header "$bin" > "$dec" 2> "$WORK/err.txt"
+            timeout 20 "$LUAUDEC" --no-header "$bin" > "$dec" 2> "$WORK/$name.O$O.g$G.err"
             rc=$?
             # 3: decompiled with fallback comments (reported below)
             if [ $rc -ne 0 ] && [ $rc -ne 3 ]; then
-                report "$label" "luaudec failed (rc=$rc)" "$(cat "$WORK/err.txt")"
+                report "$label" "luaudec failed (rc=$rc)" "$(cat "$WORK/$name.O$O.g$G.err")"
                 continue
             fi
             if grep -q "luaudec:" "$dec"; then
                 report "$label" "fallback in output" "$(grep -n "luaudec:" "$dec")"
                 continue
             fi
-            if ! "$LUAU_COMPILE" --binary -O$O "$dec" > /dev/null 2> "$WORK/err.txt"; then
-                report "$label" "decompiled output does not compile" "$(cat "$WORK/err.txt")"
+            if ! "$LUAU_COMPILE" --binary -O$O "$dec" > /dev/null 2> "$WORK/$name.O$O.g$G.err"; then
+                report "$label" "decompiled output does not compile" "$(cat "$WORK/$name.O$O.g$G.err")"
                 continue
             fi
             if [ $compile_only -eq 0 ]; then
